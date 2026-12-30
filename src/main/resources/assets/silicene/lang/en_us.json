@@ -4,11 +4,15 @@
   "silicene.option.enabled": "Enable",
   "silicene.option.enabled.tooltip": "Enables asynchronous reprojection.",
   "silicene.option.reprojection_interpolation": "Frame Interpolation",
-  "silicene.option.reprojection_interpolation.tooltip": "Enables asynchronous frame interpolation for smoother motion.",
+  "silicene.option.reprojection_interpolation.tooltip": "Decouples world rendering and display frame rates for a smoother visual experience.",
   "silicene.option.horizontal_overscan": "Horizontal Overscan",
   "silicene.option.horizontal_overscan.tooltip": "Pre-renders extra horizontal field of view to reduce edge artifacts during fast camera turns.",
   "silicene.option.vertical_overscan": "Vertical Overscan",
   "silicene.option.vertical_overscan.tooltip": "Pre-renders extra vertical field of view to reduce edge artifacts during fast camera turns.",
   "silicene.option.overscan.off": "Off",
-  "silicene.option.overscan.percent": "+%s%%"
+  "silicene.option.overscan.percent": "+%s%%",
+  "silicene.option.prediction_strength": "Camera Pre-Rotation",
+  "silicene.option.prediction_strength.tooltip": "Reduces black edges while turning by predicting camera movement.",
+  "silicene.option.prediction.off": "Off",
+  "silicene.option.prediction.percent": "%s%%"
 }

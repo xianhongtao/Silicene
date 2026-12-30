@@ -1,0 +1,133 @@
+package xianhongtao.silicene.camera;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.Minecraft;
+import org.lwjgl.sdl.SDLMouse;
+
+/**
+ * Coordinates the 1000Hz Win32 Raw Input sideband stream with Minecraft's MouseHandler,
+ * PoseSampler, and CameraPreRotation, handling mouse sensitivity scaling, GUI/focus
+ * re-anchoring, and clean SDL3 relative-mode handoff on shutdown.
+ */
+public final class RawMouseBridge {
+	private final PoseSampler poseSampler;
+	private final CameraPreRotation preRotation;
+	private final Win32RawMouseInput rawInput = new Win32RawMouseInput();
+
+	public RawMouseBridge(PoseSampler poseSampler, CameraPreRotation preRotation) {
+		this.poseSampler = poseSampler;
+		this.preRotation = preRotation;
+	}
+
+	public void start() {
+		this.rawInput.start(this::onRawAngleDelta);
+	}
+
+	public void stopAndRestoreSdl() {
+		this.rawInput.setActive(false, 0.0f, 0.0f);
+		this.rawInput.setForwarding(false);
+		this.poseSampler.setRawInputActive(false);
+		this.rawInput.stop();
+
+		if (RenderSystem.isOnRenderThread()) {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed() && mc.getWindow() != null) {
+				long handle = mc.getWindow().handle();
+				if (handle != 0L) {
+					SDLMouse.SDL_SetWindowRelativeMouseMode(handle, false);
+					SDLMouse.SDL_SetWindowRelativeMouseMode(handle, true);
+				}
+			}
+		}
+	}
+
+	public void updateState(Minecraft mc, boolean swapchainTakenOver) {
+		boolean guiOpen = mc.gui.screen() != null;
+		boolean shouldForward = swapchainTakenOver
+				&& this.rawInput.isStarted()
+				&& mc.level != null
+				&& mc.player != null
+				&& !guiOpen
+				&& mc.getWindow().isFocused()
+				&& mc.mouseHandler.isMouseGrabbed();
+		boolean shouldPoseTrack = shouldForward && !mc.options.smoothCamera;
+
+		boolean wasForwarding = this.rawInput.isForwardingActive();
+		if (!shouldForward) {
+			if (wasForwarding || this.rawInput.isActive() || this.poseSampler.isRawInputActive()) {
+				this.rawInput.setActive(false, 0.0f, 0.0f);
+				this.rawInput.setForwarding(false);
+				this.poseSampler.setRawInputActive(false);
+				if (mc.player != null) {
+					this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+				} else {
+					this.poseSampler.clearRawDelta();
+				}
+			}
+			return;
+		}
+
+		if (!wasForwarding) {
+			this.rawInput.clearPendingGameCounts();
+			// Reclaim WM_INPUT after SDL3's grabMouse() re-registered relative mode on SDL's window.
+			this.rawInput.reregisterDevice();
+			this.rawInput.setForwarding(true);
+		}
+
+		if (!shouldPoseTrack) {
+			if (this.rawInput.isActive() || this.poseSampler.isRawInputActive()) {
+				this.rawInput.setActive(false, 0.0f, 0.0f);
+				this.poseSampler.setRawInputActive(false);
+				this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+			}
+			return;
+		}
+
+		if (!this.rawInput.isActive()) {
+			// Anchor once from the live player pose before switching exclusively to the continuous raw stream.
+			this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+			this.poseSampler.setRawInputActive(true);
+		}
+
+		double sens = mc.options.sensitivity().get();
+		double f = sens * 0.6000000238418579 + 0.20000000298023224;
+		double f3 = f * f * f;
+		boolean scoping = mc.options.getCameraType().isFirstPerson() && mc.player.isScoping();
+		double degPerCount = (scoping ? f3 : f3 * 8.0) * 0.15;
+		float xSign = Boolean.TRUE.equals(mc.options.invertMouseX().get()) ? -1.0f : 1.0f;
+		float ySign = Boolean.TRUE.equals(mc.options.invertMouseY().get()) ? -1.0f : 1.0f;
+		this.rawInput.setActive(true, (float) (degPerCount * xSign), (float) (degPerCount * ySign));
+	}
+
+	/**
+	 * Fallback angular velocity feed from main-thread SDL3 samples when Raw Input is inactive.
+	 */
+	public void onMainThreadPoseSample(float yawDeg, float pitchDeg) {
+		if (!this.rawInput.isActive()) {
+			this.preRotation.recordMouseSample(yawDeg, pitchDeg, System.nanoTime());
+		}
+	}
+
+	public boolean isForwardingActive() {
+		return this.rawInput.isForwardingActive();
+	}
+
+	public void drainPendingCounts(long[] outDxDy) {
+		this.rawInput.drainPendingGameCounts(outDxDy);
+	}
+
+	public Win32RawMouseInput.ButtonEvent pollPendingButtonEvent() {
+		return this.rawInput.pollButtonEvent();
+	}
+
+	public Win32RawMouseInput.ScrollEvent pollPendingScrollEvent() {
+		return this.rawInput.pollScrollEvent();
+	}
+
+	private void onRawAngleDelta(float dYawDeg, float dPitchDeg) {
+		CameraPose updated = this.poseSampler.addRawMouseAngleDelta(dYawDeg, dPitchDeg);
+		if (updated != null) {
+			this.preRotation.recordDelta(dYawDeg, dPitchDeg, updated.timestampNanos());
+		}
+	}
+}

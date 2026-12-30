@@ -1,5 +1,6 @@
 plugins {
 	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'com.diffplug.spotless' version "${spotless_version}"
 	id 'maven-publish'
 }
 
@@ -32,6 +33,13 @@ dependencies {
 	// Sodium (Config API & hard dependency)
 	implementation "net.caffeinemc:sodium-fabric:${project.sodium_version}"
 
+	// Optional compatibility dependencies for compilation and dev testing
+	compileOnly "maven.modrinth:YL57xq9U:${project.iris_version}"
+	localRuntime "maven.modrinth:YL57xq9U:${project.iris_version}"
+	testRuntimeOnly "maven.modrinth:YL57xq9U:${project.iris_version}"
+	compileOnly "maven.modrinth:uCdwusMi:${project.dh_version}"
+	localRuntime "maven.modrinth:uCdwusMi:${project.dh_version}"
+
 	// Unit testing
 	testImplementation platform("org.junit:junit-bom:${project.junit_version}")
 	testImplementation "org.junit.jupiter:junit-jupiter"
@@ -40,6 +48,41 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+}
+
+spotless {
+	encoding 'UTF-8'
+	lineEndings 'UNIX'
+
+	java {
+		target 'src/*/java/**/*.java'
+		palantirJavaFormat('2.71.0')
+		formatAnnotations()
+		removeUnusedImports()
+		importOrder('', 'java|javax', '\\#')
+		leadingSpacesToTabs(4)
+		trimTrailingWhitespace()
+		endWithNewline()
+	}
+
+	format 'shaders', {
+		target 'src/main/resources/assets/silicene/shaders/**/*.comp'
+		leadingTabsToSpaces(4)
+		trimTrailingWhitespace()
+		endWithNewline()
+	}
+
+	format 'json', {
+		target 'src/main/resources/**/*.json'
+		trimTrailingWhitespace()
+		endWithNewline()
+	}
+
+	format 'misc', {
+		target '*.gradle', '.gitignore', '.editorconfig'
+		trimTrailingWhitespace()
+		endWithNewline()
+	}
 }
 
 processResources {

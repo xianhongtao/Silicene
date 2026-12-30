@@ -20,6 +20,10 @@ import java.util.function.Consumer;
 public final class SiliceneConfig {
 	public static final int MIN_OVERSCAN_PERCENT = 0;
 	public static final int MAX_OVERSCAN_PERCENT = 40;
+	public static final int MIN_PREDICTION_PERCENT = 0;
+	public static final int MAX_PREDICTION_PERCENT = 150;
+	public static final int PREDICTION_STEP = 5;
+	public static final int DEFAULT_PREDICTION_PERCENT = 100;
 
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -130,12 +134,24 @@ public final class SiliceneConfig {
 		this.data.verticalOverscanPercent = clampOverscan(verticalOverscanPercent);
 	}
 
+	public int getPredictionStrengthPercent() {
+		return this.data.predictionStrengthPercent;
+	}
+
+	public void setPredictionStrengthPercent(int predictionStrengthPercent) {
+		this.data.predictionStrengthPercent = clampPrediction(predictionStrengthPercent);
+	}
+
 	public Path getConfigPath() {
 		return this.configPath;
 	}
 
 	public static int clampOverscan(int value) {
 		return Math.max(MIN_OVERSCAN_PERCENT, Math.min(MAX_OVERSCAN_PERCENT, value));
+	}
+
+	public static int clampPrediction(int value) {
+		return Math.max(MIN_PREDICTION_PERCENT, Math.min(MAX_PREDICTION_PERCENT, value));
 	}
 
 	private static final class Data {
@@ -151,9 +167,13 @@ public final class SiliceneConfig {
 		@SerializedName("verticalOverscanPercent")
 		int verticalOverscanPercent = 0;
 
+		@SerializedName("predictionStrengthPercent")
+		int predictionStrengthPercent = DEFAULT_PREDICTION_PERCENT;
+
 		void clamp() {
 			this.horizontalOverscanPercent = clampOverscan(this.horizontalOverscanPercent);
 			this.verticalOverscanPercent = clampOverscan(this.verticalOverscanPercent);
+			this.predictionStrengthPercent = clampPrediction(this.predictionStrengthPercent);
 		}
 	}
 }

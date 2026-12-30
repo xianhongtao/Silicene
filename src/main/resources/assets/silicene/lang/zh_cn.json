@@ -4,11 +4,15 @@
   "silicene.option.enabled": "启用",
   "silicene.option.enabled.tooltip": "启用异步重投影",
   "silicene.option.reprojection_interpolation": "重投影补帧",
-  "silicene.option.reprojection_interpolation.tooltip": "启用异步补帧功能，提高流畅度",
+  "silicene.option.reprojection_interpolation.tooltip": "解耦主渲染和上屏渲染的帧率，提供更流畅的视觉体验",
   "silicene.option.horizontal_overscan": "水平视野扩展渲染",
   "silicene.option.horizontal_overscan.tooltip": "在水平方向上预渲染额外的视野，以降低快速转动镜头时的边缘伪影",
   "silicene.option.vertical_overscan": "垂直视野扩展渲染",
   "silicene.option.vertical_overscan.tooltip": "在垂直方向上预渲染额外的视野，以降低快速转动镜头时的边缘伪影",
   "silicene.option.overscan.off": "关闭",
-  "silicene.option.overscan.percent": "+%s%%"
+  "silicene.option.overscan.percent": "+%s%%",
+  "silicene.option.prediction_strength": "摄像机预转幅度",
+  "silicene.option.prediction_strength.tooltip": "转动视角时，通过预测摄像机的运动来减少黑边",
+  "silicene.option.prediction.off": "关闭",
+  "silicene.option.prediction.percent": "%s%%"
 }

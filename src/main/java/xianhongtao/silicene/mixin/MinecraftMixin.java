@@ -1,0 +1,109 @@
+package xianhongtao.silicene.mixin;
+
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.device.GpuSurface;
+import com.mojang.renderpearl.api.device.SurfaceException;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import xianhongtao.silicene.Silicene;
+import xianhongtao.silicene.state.ResetReason;
+
+import java.util.function.BooleanSupplier;
+
+@Mixin(Minecraft.class)
+public abstract class MinecraftMixin {
+	@Redirect(
+			method = "<init>",
+			at =
+					@At(
+							value = "INVOKE",
+							target =
+									"Lcom/mojang/renderpearl/api/device/GpuDevice;createSurface(JLjava/util/function/BooleanSupplier;Z)Lcom/mojang/renderpearl/api/device/GpuSurface;"))
+	private GpuSurface silicene$selectBestSurface(
+			GpuDevice device, long windowHandle, BooleanSupplier isMinimized, boolean preferDXGI) {
+		boolean useDxgi = preferDXGI;
+		if (Boolean.getBoolean("silicene.forceVulkanWsi")) {
+			useDxgi = false;
+		} else if (device.getDeviceInfo().features().dxgiSurface()) {
+			// Always prefer native D3D12/DXGI surface when supported so toggling Silicene ON
+			// mid-session never stays stuck on slow Windows Vulkan WSI.
+			useDxgi = true;
+		}
+		return device.createSurface(windowHandle, isMinimized, useDxgi);
+	}
+
+	@Inject(method = "renderFrame", at = @At("HEAD"))
+	private void silicene$beforeRenderFrame(boolean renderLevel, CallbackInfo ci) {
+		Silicene.getController().onBeforeRenderFrame((Minecraft) (Object) this);
+	}
+
+	@Redirect(
+			method = "renderFrame",
+			at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/device/GpuSurface;acquireNextTexture()V"))
+	private void silicene$guardAcquireNextTexture(GpuSurface surface) throws SurfaceException {
+		if (!Silicene.getController().isSwapchainTakenOver()) {
+			surface.acquireNextTexture();
+		}
+	}
+
+	@Redirect(
+			method = "renderFrame",
+			at =
+					@At(
+							value = "INVOKE",
+							target =
+									"Lcom/mojang/renderpearl/api/device/GpuSurface;blitFromTexture(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"))
+	private void silicene$guardBlitFromTexture(GpuSurface surface, CommandEncoder encoder, GpuTextureView texture) {
+		if (!Silicene.getController().isSwapchainTakenOver()) {
+			GpuTextureView view = Silicene.getController().resolveSyncBlitTextureView(texture);
+			surface.blitFromTexture(encoder, view);
+		}
+	}
+
+	@Redirect(
+			method = "renderFrame",
+			at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/device/GpuSurface;present()V"))
+	private void silicene$guardPresent(GpuSurface surface) {
+		if (!Silicene.getController().isSwapchainTakenOver()) {
+			surface.present();
+		}
+	}
+
+	@Inject(
+			method = "renderFrame",
+			at =
+					@At(
+							value = "INVOKE",
+							target = "Lcom/mojang/renderpearl/api/commands/CommandEncoder;submit()V",
+							shift = At.Shift.AFTER))
+	private void silicene$afterEncoderSubmit(boolean renderLevel, CallbackInfo ci) {
+		Silicene.getController().onAfterEncoderSubmit();
+	}
+
+	@Inject(method = "renderFrame", at = @At("TAIL"))
+	private void silicene$afterRenderFramePresent(boolean renderLevel, CallbackInfo ci) {
+		Silicene.getController().onAfterPresent((Minecraft) (Object) this);
+	}
+
+	@Inject(method = "setLevel", at = @At("HEAD"))
+	private void silicene$onSetLevel(ClientLevel level, CallbackInfo ci) {
+		Silicene.getLifecycle().requestReset(ResetReason.LEVEL_CHANGE);
+	}
+
+	@Inject(method = "invalidateSurfaceConfiguration", at = @At("HEAD"))
+	private void silicene$onInvalidateSurface(CallbackInfo ci) {
+		Silicene.getLifecycle().requestReset(ResetReason.SWAPCHAIN_RECREATE);
+	}
+
+	@Inject(method = "close", at = @At("HEAD"))
+	private void silicene$onClose(CallbackInfo ci) {
+		Silicene.getLifecycle().requestReset(ResetReason.SHUTDOWN);
+	}
+}

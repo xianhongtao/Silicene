@@ -1,0 +1,264 @@
+package xianhongtao.silicene.vulkan;
+
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
+import org.lwjgl.vulkan.VkDescriptorImageInfo;
+import org.lwjgl.vulkan.VkDescriptorPoolCreateInfo;
+import org.lwjgl.vulkan.VkDescriptorPoolSize;
+import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
+import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
+import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
+import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
+import org.lwjgl.vulkan.VkPushConstantRange;
+import org.lwjgl.vulkan.VkSamplerCreateInfo;
+import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
+import org.lwjgl.vulkan.VkWriteDescriptorSet;
+
+import java.nio.ByteBuffer;
+import java.nio.LongBuffer;
+
+public final class HandMaskDilatePipeline {
+	private static final String SHADER_RESOURCE = "assets/silicene/shaders/hand_mask_dilate.comp";
+	private static final int PUSH_CONSTANT_SIZE = 16;
+	private static final int WORKGROUP_SIZE = 16;
+	private static final float DEFAULT_EPSILON = 1.0e-6f;
+
+	private long shaderModule;
+	private long sampler;
+	private long descriptorSetLayout;
+	private long pipelineLayout;
+	private long pipeline;
+	private long descriptorPool;
+	private long descriptorSet;
+
+	public boolean isInitialized() {
+		return this.pipeline != 0L;
+	}
+
+	public void init(VulkanDevice device) {
+		if (isInitialized()) {
+			return;
+		}
+		byte[] spirv = SpirvCompiler.compileComputeResource(SHADER_RESOURCE);
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			ByteBuffer codeBuf = stack.malloc(spirv.length);
+			codeBuf.put(spirv).flip();
+
+			VkShaderModuleCreateInfo moduleInfo =
+					VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(codeBuf);
+			LongBuffer pModule = stack.mallocLong(1);
+			checkVk(VK10.vkCreateShaderModule(device.vkDevice(), moduleInfo, null, pModule), "vkCreateShaderModule");
+			this.shaderModule = pModule.get(0);
+
+			VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
+					.sType$Default()
+					.magFilter(VK10.VK_FILTER_NEAREST)
+					.minFilter(VK10.VK_FILTER_NEAREST)
+					.mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
+					.addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.maxLod(1.0f);
+			LongBuffer pSampler = stack.mallocLong(1);
+			checkVk(VK10.vkCreateSampler(device.vkDevice(), samplerInfo, null, pSampler), "vkCreateSampler");
+			this.sampler = pSampler.get(0);
+
+			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(3, stack);
+			bindings.get(0)
+					.binding(0)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					.descriptorCount(1)
+					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+			bindings.get(1)
+					.binding(1)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					.descriptorCount(1)
+					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+			bindings.get(2)
+					.binding(2)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+					.descriptorCount(1)
+					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+
+			VkDescriptorSetLayoutCreateInfo setLayoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
+					.sType$Default()
+					.pBindings(bindings);
+			LongBuffer pSetLayout = stack.mallocLong(1);
+			checkVk(
+					VK10.vkCreateDescriptorSetLayout(device.vkDevice(), setLayoutInfo, null, pSetLayout),
+					"vkCreateDescriptorSetLayout");
+			this.descriptorSetLayout = pSetLayout.get(0);
+
+			VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack)
+					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
+					.offset(0)
+					.size(PUSH_CONSTANT_SIZE);
+
+			VkPipelineLayoutCreateInfo layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+					.sType$Default()
+					.pSetLayouts(stack.longs(this.descriptorSetLayout))
+					.pPushConstantRanges(pushRange);
+			LongBuffer pPipelineLayout = stack.mallocLong(1);
+			checkVk(
+					VK10.vkCreatePipelineLayout(device.vkDevice(), layoutInfo, null, pPipelineLayout),
+					"vkCreatePipelineLayout");
+			this.pipelineLayout = pPipelineLayout.get(0);
+
+			VkComputePipelineCreateInfo.Buffer pipeInfo =
+					VkComputePipelineCreateInfo.calloc(1, stack).sType$Default().layout(this.pipelineLayout);
+			pipeInfo.stage()
+					.sType$Default()
+					.stage(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
+					.module(this.shaderModule)
+					.pName(stack.UTF8("main"));
+			LongBuffer pPipeline = stack.mallocLong(1);
+			checkVk(
+					VK10.vkCreateComputePipelines(device.vkDevice(), VK10.VK_NULL_HANDLE, pipeInfo, null, pPipeline),
+					"vkCreateComputePipelines");
+			this.pipeline = pPipeline.get(0);
+
+			VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(2, stack);
+			poolSizes
+					.get(0)
+					.type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					.descriptorCount(2);
+			poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1);
+
+			VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
+					.sType$Default()
+					.maxSets(1)
+					.pPoolSizes(poolSizes);
+			LongBuffer pPool = stack.mallocLong(1);
+			checkVk(VK10.vkCreateDescriptorPool(device.vkDevice(), poolInfo, null, pPool), "vkCreateDescriptorPool");
+			this.descriptorPool = pPool.get(0);
+
+			VkDescriptorSetAllocateInfo allocInfo = VkDescriptorSetAllocateInfo.calloc(stack)
+					.sType$Default()
+					.descriptorPool(this.descriptorPool)
+					.pSetLayouts(stack.longs(this.descriptorSetLayout));
+			LongBuffer pSet = stack.mallocLong(1);
+			checkVk(VK10.vkAllocateDescriptorSets(device.vkDevice(), allocInfo, pSet), "vkAllocateDescriptorSets");
+			this.descriptorSet = pSet.get(0);
+		}
+	}
+
+	public void recordDispatch(
+			VulkanDevice device,
+			VkCommandBuffer cmdBuf,
+			long depthTex1View,
+			long depthTex2View,
+			long handMaskView,
+			int width,
+			int height,
+			int radius) {
+		if (!isInitialized() || depthTex1View == 0L || depthTex2View == 0L || handMaskView == 0L) {
+			return;
+		}
+		int clampedRadius = Math.max(1, Math.min(8, radius));
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkDescriptorImageInfo.Buffer d1Info = VkDescriptorImageInfo.calloc(1, stack)
+					.sampler(this.sampler)
+					.imageView(depthTex1View)
+					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+			VkDescriptorImageInfo.Buffer d2Info = VkDescriptorImageInfo.calloc(1, stack)
+					.sampler(this.sampler)
+					.imageView(depthTex2View)
+					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+			VkDescriptorImageInfo.Buffer maskInfo = VkDescriptorImageInfo.calloc(1, stack)
+					.imageView(handMaskView)
+					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+
+			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(3, stack);
+			writes.get(0)
+					.sType$Default()
+					.dstSet(this.descriptorSet)
+					.dstBinding(0)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					.descriptorCount(1)
+					.pImageInfo(d1Info);
+			writes.get(1)
+					.sType$Default()
+					.dstSet(this.descriptorSet)
+					.dstBinding(1)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					.descriptorCount(1)
+					.pImageInfo(d2Info);
+			writes.get(2)
+					.sType$Default()
+					.dstSet(this.descriptorSet)
+					.dstBinding(2)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+					.descriptorCount(1)
+					.pImageInfo(maskInfo);
+			VK10.vkUpdateDescriptorSets(device.vkDevice(), writes, null);
+
+			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
+
+			VK10.vkCmdBindPipeline(cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.pipeline);
+			VK10.vkCmdBindDescriptorSets(
+					cmdBuf,
+					VK10.VK_PIPELINE_BIND_POINT_COMPUTE,
+					this.pipelineLayout,
+					0,
+					stack.longs(this.descriptorSet),
+					null);
+
+			ByteBuffer pushBuf = stack.malloc(PUSH_CONSTANT_SIZE);
+			pushBuf.putInt(0, width);
+			pushBuf.putInt(4, height);
+			pushBuf.putInt(8, clampedRadius);
+			pushBuf.putFloat(12, DEFAULT_EPSILON);
+			pushBuf.position(0).limit(PUSH_CONSTANT_SIZE);
+
+			VK10.vkCmdPushConstants(cmdBuf, this.pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);
+
+			int groupsX = (width + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
+			int groupsY = (height + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
+			VK10.vkCmdDispatch(cmdBuf, groupsX, groupsY, 1);
+
+			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
+		}
+	}
+
+	public void destroy(VulkanDevice device) {
+		if (device != null) {
+			if (this.descriptorPool != 0L) {
+				VK10.vkDestroyDescriptorPool(device.vkDevice(), this.descriptorPool, null);
+			}
+			if (this.pipeline != 0L) {
+				VK10.vkDestroyPipeline(device.vkDevice(), this.pipeline, null);
+			}
+			if (this.pipelineLayout != 0L) {
+				VK10.vkDestroyPipelineLayout(device.vkDevice(), this.pipelineLayout, null);
+			}
+			if (this.descriptorSetLayout != 0L) {
+				VK10.vkDestroyDescriptorSetLayout(device.vkDevice(), this.descriptorSetLayout, null);
+			}
+			if (this.sampler != 0L) {
+				VK10.vkDestroySampler(device.vkDevice(), this.sampler, null);
+			}
+			if (this.shaderModule != 0L) {
+				VK10.vkDestroyShaderModule(device.vkDevice(), this.shaderModule, null);
+			}
+		}
+		this.descriptorPool = 0L;
+		this.descriptorSet = 0L;
+		this.pipeline = 0L;
+		this.pipelineLayout = 0L;
+		this.descriptorSetLayout = 0L;
+		this.sampler = 0L;
+		this.shaderModule = 0L;
+	}
+
+	private static void checkVk(int result, String call) {
+		if (result != VK10.VK_SUCCESS) {
+			throw new IllegalStateException(call + " failed: VkResult=" + result);
+		}
+	}
+}

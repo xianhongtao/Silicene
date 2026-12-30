@@ -3,7 +3,25 @@
 	"package": "xianhongtao.silicene.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"mixins": [],
-	"client": [],
+	"client": [
+		"CameraMixin",
+		"D3D12GpuSurfaceMixin",
+		"GameRendererMixin",
+		"GuiRendererMixin",
+		"MinecraftMixin",
+		"MouseHandlerMixin",
+		"VulkanBackendMixin",
+		"VulkanCommandEncoderMixin",
+		"VulkanGpuSurfaceMixin",
+		"VulkanQueueSubmissionMixin",
+		"WindowMixin",
+		"accessor.D3D12GpuSurfaceAccessor",
+		"accessor.FrontendGpuDeviceAccessor",
+		"accessor.FrontendGpuSurfaceAccessor",
+		"accessor.VulkanCommandEncoderAccessor",
+		"accessor.VulkanGpuSurfaceAccessor",
+		"accessor.VulkanTransientMemoryAccessor"
+	],
 	"injectors": {
 		"defaultRequire": 1
 	},
