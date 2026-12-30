@@ -1,0 +1,14 @@
+{
+  "silicene.config.page": "Async Reprojection",
+  "silicene.config.group.general": "General",
+  "silicene.option.enabled": "Enable",
+  "silicene.option.enabled.tooltip": "Enables asynchronous reprojection.",
+  "silicene.option.reprojection_interpolation": "Frame Interpolation",
+  "silicene.option.reprojection_interpolation.tooltip": "Enables asynchronous frame interpolation for smoother motion.",
+  "silicene.option.horizontal_overscan": "Horizontal Overscan",
+  "silicene.option.horizontal_overscan.tooltip": "Pre-renders extra horizontal field of view to reduce edge artifacts during fast camera turns.",
+  "silicene.option.vertical_overscan": "Vertical Overscan",
+  "silicene.option.vertical_overscan.tooltip": "Pre-renders extra vertical field of view to reduce edge artifacts during fast camera turns.",
+  "silicene.option.overscan.off": "Off",
+  "silicene.option.overscan.percent": "+%s%%"
+}

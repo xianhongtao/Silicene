@@ -1,0 +1,35 @@
+{
+	"schemaVersion": 1,
+	"id": "silicene",
+	"version": "${version}",
+	"name": "Silicene",
+	"description": "Asynchronous reprojection mod for Minecraft.",
+	"authors": [
+		"xianhongtao"
+	],
+	"contact": {
+		"homepage": "https://github.com/xianhongtao/silicene",
+		"sources": "https://github.com/xianhongtao/silicene"
+	},
+	"license": "LGPL-3.0-or-later",
+	"icon": "assets/silicene/icon.png",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"xianhongtao.silicene.fabric.SiliceneFabricClient"
+		],
+		"sodium:config_api_user": [
+			"xianhongtao.silicene.config.SiliceneSodiumConfig"
+		]
+	},
+	"mixins": [
+		"silicene.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4.1",
+		"java": ">=25",
+		"fabric-api": "*",
+		"sodium": ">=0.9.0"
+	}
+}
