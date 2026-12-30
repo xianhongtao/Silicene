@@ -45,8 +45,24 @@ public final class ReprojectionLifecycleManager {
 		}
 	}
 
+	public synchronized void onLevelAttached() {
+		if (this.state == ReprojectionState.ACTIVE) {
+			requestReset(ResetReason.LEVEL_CHANGE);
+		} else if (this.state == ReprojectionState.INACTIVE || this.state == ReprojectionState.DISCONNECTED) {
+			this.stableFramesAfterReset = 0;
+			this.state = ReprojectionState.INACTIVE;
+		}
+	}
+
 	public synchronized void requestReset(ResetReason reason) {
-		if (this.state == ReprojectionState.DRAINING_RESET) {
+		if (this.state == ReprojectionState.DRAINING_RESET || this.state == ReprojectionState.SHUTDOWN) {
+			return;
+		}
+		if (this.state == ReprojectionState.DISCONNECTED) {
+			// Closing from the title screen is terminal, but disconnect already drained the world.
+			if (reason == ResetReason.SHUTDOWN) {
+				this.state = ReprojectionState.SHUTDOWN;
+			}
 			return;
 		}
 		ReprojectionState previous = this.state;
@@ -58,7 +74,12 @@ public final class ReprojectionLifecycleManager {
 		try {
 			this.drainCallback.run();
 		} finally {
-			this.state = ReprojectionState.INACTIVE;
+			// Disconnect screens can render while Minecraft still references the old level.
+			this.state = switch (reason) {
+				case DISCONNECT -> ReprojectionState.DISCONNECTED;
+				case SHUTDOWN -> ReprojectionState.SHUTDOWN;
+				default -> ReprojectionState.INACTIVE;
+			};
 		}
 	}
 

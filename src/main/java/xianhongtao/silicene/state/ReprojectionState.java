@@ -3,5 +3,7 @@ package xianhongtao.silicene.state;
 public enum ReprojectionState {
 	INACTIVE,
 	ACTIVE,
-	DRAINING_RESET
+	DISCONNECTED,
+	DRAINING_RESET,
+	SHUTDOWN
 }

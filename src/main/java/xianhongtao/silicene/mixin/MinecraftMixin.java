@@ -94,7 +94,22 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "setLevel", at = @At("HEAD"))
 	private void silicene$onSetLevel(ClientLevel level, CallbackInfo ci) {
-		Silicene.getLifecycle().requestReset(ResetReason.LEVEL_CHANGE);
+		if (level == null) {
+			Silicene.getLifecycle().requestReset(ResetReason.DISCONNECT);
+		} else {
+			Silicene.getLifecycle().onLevelAttached();
+		}
+	}
+
+	@Inject(
+			method = {
+				"disconnectFromWorld",
+				"disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V",
+				"clearClientLevel"
+			},
+			at = @At("HEAD"))
+	private void silicene$onDisconnect(CallbackInfo ci) {
+		Silicene.getLifecycle().requestReset(ResetReason.DISCONNECT);
 	}
 
 	@Inject(method = "invalidateSurfaceConfiguration", at = @At("HEAD"))
@@ -102,7 +117,9 @@ public abstract class MinecraftMixin {
 		Silicene.getLifecycle().requestReset(ResetReason.SWAPCHAIN_RECREATE);
 	}
 
-	@Inject(method = "close", at = @At("HEAD"))
+	@Inject(
+			method = {"exitWorldAndClose", "close"},
+			at = @At("HEAD"))
 	private void silicene$onClose(CallbackInfo ci) {
 		Silicene.getLifecycle().requestReset(ResetReason.SHUTDOWN);
 	}
