@@ -56,7 +56,7 @@ public final class IrisCompatBridge {
 		this.baselineInitialized = false;
 	}
 
-	public record DepthViews(long depthTex1View, long depthTex2View) {}
+	public record DepthViews(long depthTex1View, long depthTex2View, int width, int height) {}
 
 	private static final class IrisRuntime {
 		private static final Field RENDER_TARGETS_FIELD = lookupRenderTargetsField();
@@ -96,12 +96,19 @@ public final class IrisCompatBridge {
 				}
 				GpuTextureView depth1 = renderTargets.getDepthTextureView(1);
 				GpuTextureView depth2 = renderTargets.getDepthTextureView(2);
-				long view1 = RenderPearlBridge.getVkImageView(depth1);
-				long view2 = RenderPearlBridge.getVkImageView(depth2);
-				if (view1 == 0L || view2 == 0L) {
+				if (depth1 == null || depth2 == null) {
 					return Optional.empty();
 				}
-				return Optional.of(new DepthViews(view1, view2));
+				long view1 = RenderPearlBridge.getVkImageView(depth1);
+				long view2 = RenderPearlBridge.getVkImageView(depth2);
+				int w1 = depth1.getWidth(0);
+				int h1 = depth1.getHeight(0);
+				int w2 = depth2.getWidth(0);
+				int h2 = depth2.getHeight(0);
+				if (view1 == 0L || view2 == 0L || w1 <= 0 || h1 <= 0 || w1 != w2 || h1 != h2) {
+					return Optional.empty();
+				}
+				return Optional.of(new DepthViews(view1, view2, w1, h1));
 			} catch (IllegalAccessException | RuntimeException e) {
 				if (!loggedFieldError) {
 					loggedFieldError = true;

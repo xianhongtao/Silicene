@@ -1,9 +1,10 @@
 package xianhongtao.silicene.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.device.GpuSurface;
-import com.mojang.renderpearl.api.device.SurfaceException;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -11,7 +12,6 @@ import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import xianhongtao.silicene.Silicene;
 import xianhongtao.silicene.state.ResetReason;
@@ -20,7 +20,7 @@ import java.util.function.BooleanSupplier;
 
 @Mixin(Minecraft.class)
 public abstract class MinecraftMixin {
-	@Redirect(
+	@WrapOperation(
 			method = "<init>",
 			at =
 					@At(
@@ -28,7 +28,11 @@ public abstract class MinecraftMixin {
 							target =
 									"Lcom/mojang/renderpearl/api/device/GpuDevice;createSurface(JLjava/util/function/BooleanSupplier;Z)Lcom/mojang/renderpearl/api/device/GpuSurface;"))
 	private GpuSurface silicene$selectBestSurface(
-			GpuDevice device, long windowHandle, BooleanSupplier isMinimized, boolean preferDXGI) {
+			GpuDevice device,
+			long windowHandle,
+			BooleanSupplier isMinimized,
+			boolean preferDXGI,
+			Operation<GpuSurface> original) {
 		boolean useDxgi = preferDXGI;
 		if (Boolean.getBoolean("silicene.forceVulkanWsi")) {
 			useDxgi = false;
@@ -37,7 +41,7 @@ public abstract class MinecraftMixin {
 			// mid-session never stays stuck on slow Windows Vulkan WSI.
 			useDxgi = true;
 		}
-		return device.createSurface(windowHandle, isMinimized, useDxgi);
+		return original.call(device, windowHandle, isMinimized, useDxgi);
 	}
 
 	@Inject(method = "renderFrame", at = @At("HEAD"))
@@ -45,35 +49,36 @@ public abstract class MinecraftMixin {
 		Silicene.getController().onBeforeRenderFrame((Minecraft) (Object) this);
 	}
 
-	@Redirect(
+	@WrapOperation(
 			method = "renderFrame",
 			at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/device/GpuSurface;acquireNextTexture()V"))
-	private void silicene$guardAcquireNextTexture(GpuSurface surface) throws SurfaceException {
+	private void silicene$guardAcquireNextTexture(GpuSurface surface, Operation<Void> original) {
 		if (!Silicene.getController().isSwapchainTakenOver()) {
-			surface.acquireNextTexture();
+			original.call(surface);
 		}
 	}
 
-	@Redirect(
+	@WrapOperation(
 			method = "renderFrame",
 			at =
 					@At(
 							value = "INVOKE",
 							target =
 									"Lcom/mojang/renderpearl/api/device/GpuSurface;blitFromTexture(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"))
-	private void silicene$guardBlitFromTexture(GpuSurface surface, CommandEncoder encoder, GpuTextureView texture) {
+	private void silicene$guardBlitFromTexture(
+			GpuSurface surface, CommandEncoder encoder, GpuTextureView texture, Operation<Void> original) {
 		if (!Silicene.getController().isSwapchainTakenOver()) {
 			GpuTextureView view = Silicene.getController().resolveSyncBlitTextureView(texture);
-			surface.blitFromTexture(encoder, view);
+			original.call(surface, encoder, view);
 		}
 	}
 
-	@Redirect(
+	@WrapOperation(
 			method = "renderFrame",
 			at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/device/GpuSurface;present()V"))
-	private void silicene$guardPresent(GpuSurface surface) {
+	private void silicene$guardPresent(GpuSurface surface, Operation<Void> original) {
 		if (!Silicene.getController().isSwapchainTakenOver()) {
-			surface.present();
+			original.call(surface);
 		}
 	}
 

@@ -63,6 +63,7 @@ public final class ReprojectionController {
 	private boolean vanillaPreHandDepthCaptured;
 	private boolean syncOverscanBlitReady;
 	private boolean loggedInitFailure;
+	private boolean loggedIrisDepthSizeMismatch;
 
 	private int activeAsyncWriteSlot = -1;
 	private int pendingPublishSlot = -1;
@@ -433,7 +434,10 @@ public final class ReprojectionController {
 				prepareAsyncPublish(mc, config, optVkEncoder.get(), renderPose);
 			} else if (!useAsync) {
 				abortActiveAsyncWriteSlot();
-				if (optDevice.isPresent() && optVkEncoder.isPresent() && renderPose != null) {
+				if (optDevice.isPresent()
+						&& optVkEncoder.isPresent()
+						&& renderPose != null
+						&& this.depthReadyThisFrame) {
 					dispatchSyncFallback(
 							mc, optDevice.get(), optVkEncoder.get(), renderer.mainRenderTarget(), renderPose);
 				}
@@ -669,6 +673,19 @@ public final class ReprojectionController {
 			return;
 		}
 		IrisCompatBridge.DepthViews views = depthViews.get();
+		if (views.width() != width || views.height() != height) {
+			if (!this.loggedIrisDepthSizeMismatch) {
+				this.loggedIrisDepthSizeMismatch = true;
+				Silicene.LOGGER.warn(
+						"Skipping Iris depth capture due to resolution mismatch: depth={}x{}, world={}x{}",
+						views.width(),
+						views.height(),
+						width,
+						height);
+			}
+			return;
+		}
+		this.loggedIrisDepthSizeMismatch = false;
 		VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
 		this.handMaskPipeline.recordDispatch(
 				device,
@@ -770,6 +787,8 @@ public final class ReprojectionController {
 		CameraPose presentPose = (mc.gui.screen() != null) ? renderPose : this.poseSampler.getLatestPose();
 		if (presentPose == null) {
 			presentPose = renderPose;
+		} else if (presentPose != renderPose) {
+			presentPose = presentPose.withEffects(renderPose.effects());
 		}
 		boolean useSyncOverscanTarget = this.capturedWorldLayout.active()
 				&& this.targets.syncPresentTarget() != null

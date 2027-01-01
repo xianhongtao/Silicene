@@ -88,6 +88,24 @@ public record CameraPose(
 		return this.projMatrix != null;
 	}
 
+	public CameraPose withEffects(CameraEffects newEffects) {
+		return new CameraPose(
+				this.yawDeg,
+				this.pitchDeg,
+				this.rollDeg,
+				this.fovYDeg,
+				this.aspect,
+				this.timestampNanos,
+				this.sequence,
+				this.posX,
+				this.posY,
+				this.posZ,
+				this.viewRotMatrix,
+				this.projMatrix,
+				this.continuityEpoch,
+				newEffects);
+	}
+
 	public Quaternionf toOrientationQuaternion(Quaternionf dest) {
 		return dest.rotationYXZ((float) Math.toRadians(-this.yawDeg), (float) Math.toRadians(-this.pitchDeg), (float)
 				Math.toRadians(this.rollDeg));
