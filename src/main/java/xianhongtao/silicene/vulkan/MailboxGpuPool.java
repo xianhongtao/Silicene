@@ -2,19 +2,12 @@ package xianhongtao.silicene.vulkan;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
-import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.util.vma.Vma;
-import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkImageCopy;
-import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
-import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import xianhongtao.silicene.warp.FrameMailbox;
-
-import java.nio.LongBuffer;
 
 public final class MailboxGpuPool {
 	public static final int ASYNC_OUTPUT_COUNT = 1;
@@ -91,9 +84,14 @@ public final class MailboxGpuPool {
 					VkImageMemoryBarrier.calloc(FrameMailbox.SLOT_COUNT * 4 + ASYNC_OUTPUT_COUNT, stack);
 			int barrierIdx = 0;
 
+			int mailboxAccess = VK10.VK_ACCESS_SHADER_READ_BIT
+					| VK10.VK_ACCESS_SHADER_WRITE_BIT
+					| VK10.VK_ACCESS_TRANSFER_READ_BIT
+					| VK10.VK_ACCESS_TRANSFER_WRITE_BIT;
+
 			for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
 				// Transitioned to GENERAL on graphicsQueue during init and written/copied on computeQueue.
-				long[] out = createImage(
+				long[] out = VkComputeHelper.createImage2D(
 						device,
 						stack,
 						outputWidth,
@@ -107,14 +105,15 @@ public final class MailboxGpuPool {
 				this.asyncOutputImages[i] = out[0];
 				this.asyncOutputAllocations[i] = out[1];
 				this.asyncOutputImageViews[i] = out[2];
-				fillGeneralBarrier(barriers.get(barrierIdx++), this.asyncOutputImages[i]);
+				VkComputeHelper.fillGeneralBarrier(
+						barriers.get(barrierIdx++), this.asyncOutputImages[i], mailboxAccess);
 			}
 
 			// Mailbox textures are written on graphicsFamily and sampled on computeFamily;
 			// use VK_SHARING_MODE_CONCURRENT when the families differ to avoid cross-family UB.
 			for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {
 				FrameMailbox.Slot slot = mailbox.getSlot(i);
-				long[] world = createImage(
+				long[] world = VkComputeHelper.createImage2D(
 						device,
 						stack,
 						worldWidth,
@@ -126,9 +125,9 @@ public final class MailboxGpuPool {
 				slot.worldImage = world[0];
 				slot.worldAllocation = world[1];
 				slot.worldImageView = world[2];
-				fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldImage);
+				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldImage, mailboxAccess);
 
-				long[] hud = createImage(
+				long[] hud = VkComputeHelper.createImage2D(
 						device,
 						stack,
 						outputWidth,
@@ -140,9 +139,9 @@ public final class MailboxGpuPool {
 				slot.hudImage = hud[0];
 				slot.hudAllocation = hud[1];
 				slot.hudImageView = hud[2];
-				fillGeneralBarrier(barriers.get(barrierIdx++), slot.hudImage);
+				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.hudImage, mailboxAccess);
 
-				long[] mask = createImage(
+				long[] mask = VkComputeHelper.createImage2D(
 						device,
 						stack,
 						worldWidth,
@@ -154,9 +153,9 @@ public final class MailboxGpuPool {
 				slot.handMaskImage = mask[0];
 				slot.handMaskAllocation = mask[1];
 				slot.handMaskImageView = mask[2];
-				fillGeneralBarrier(barriers.get(barrierIdx++), slot.handMaskImage);
+				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.handMaskImage, mailboxAccess);
 
-				long[] depth = createImage(
+				long[] depth = VkComputeHelper.createImage2D(
 						device,
 						stack,
 						worldWidth,
@@ -168,7 +167,7 @@ public final class MailboxGpuPool {
 				slot.worldDepthImage = depth[0];
 				slot.worldDepthAllocation = depth[1];
 				slot.worldDepthImageView = depth[2];
-				fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldDepthImage);
+				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldDepthImage, mailboxAccess);
 			}
 
 			VkCommandBuffer cmdBuf = encoder.allocateAndBeginTransientCommandBuffer();
@@ -192,7 +191,7 @@ public final class MailboxGpuPool {
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
-			VkImageCopy.Buffer region = makeCopyRegion(stack, width, height);
+			VkImageCopy.Buffer region = VkComputeHelper.makeColorCopyRegion(stack, width, height);
 			VK10.vkCmdCopyImage(
 					cmdBuf,
 					srcWorldVkImage,
@@ -226,7 +225,7 @@ public final class MailboxGpuPool {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
 			if (hasHud && srcHud != 0L && dstSlot.hudImage != 0L) {
-				VkImageCopy.Buffer hudRegion = makeCopyRegion(stack, hudW, hudH);
+				VkImageCopy.Buffer hudRegion = VkComputeHelper.makeColorCopyRegion(stack, hudW, hudH);
 				VK10.vkCmdCopyImage(
 						cmdBuf,
 						srcHud,
@@ -236,7 +235,7 @@ public final class MailboxGpuPool {
 						hudRegion);
 			}
 			if (hasHandMask && srcMask != 0L && dstSlot.handMaskImage != 0L) {
-				VkImageCopy.Buffer maskRegion = makeCopyRegion(stack, maskW, maskH);
+				VkImageCopy.Buffer maskRegion = VkComputeHelper.makeColorCopyRegion(stack, maskW, maskH);
 				VK10.vkCmdCopyImage(
 						cmdBuf,
 						srcMask,
@@ -246,7 +245,7 @@ public final class MailboxGpuPool {
 						maskRegion);
 			}
 			if (hasDepth && srcDepth != 0L && dstSlot.worldDepthImage != 0L) {
-				VkImageCopy.Buffer depthRegion = makeCopyRegion(stack, maskW, maskH);
+				VkImageCopy.Buffer depthRegion = VkComputeHelper.makeColorCopyRegion(stack, maskW, maskH);
 				VK10.vkCmdCopyImage(
 						cmdBuf,
 						srcDepth,
@@ -259,26 +258,10 @@ public final class MailboxGpuPool {
 		}
 	}
 
-	private static VkImageCopy.Buffer makeCopyRegion(MemoryStack stack, int width, int height) {
-		VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
-		region.srcSubresource()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.mipLevel(0)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		region.dstSubresource()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.mipLevel(0)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		region.extent().width(width).height(height).depth(1);
-		return region;
-	}
-
 	public void destroy(VulkanDevice device, FrameMailbox mailbox) {
 		for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
 			if (device != null) {
-				destroyImage(
+				VkComputeHelper.destroyImage(
 						device,
 						this.asyncOutputImages[i],
 						this.asyncOutputAllocations[i],
@@ -292,10 +275,12 @@ public final class MailboxGpuPool {
 		for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {
 			FrameMailbox.Slot slot = mailbox.getSlot(i);
 			if (device != null) {
-				destroyImage(device, slot.worldImage, slot.worldAllocation, slot.worldImageView);
-				destroyImage(device, slot.hudImage, slot.hudAllocation, slot.hudImageView);
-				destroyImage(device, slot.handMaskImage, slot.handMaskAllocation, slot.handMaskImageView);
-				destroyImage(device, slot.worldDepthImage, slot.worldDepthAllocation, slot.worldDepthImageView);
+				VkComputeHelper.destroyImage(device, slot.worldImage, slot.worldAllocation, slot.worldImageView);
+				VkComputeHelper.destroyImage(device, slot.hudImage, slot.hudAllocation, slot.hudImageView);
+				VkComputeHelper.destroyImage(
+						device, slot.handMaskImage, slot.handMaskAllocation, slot.handMaskImageView);
+				VkComputeHelper.destroyImage(
+						device, slot.worldDepthImage, slot.worldDepthAllocation, slot.worldDepthImageView);
 			}
 			slot.worldImage = 0L;
 			slot.worldAllocation = 0L;
@@ -314,92 +299,5 @@ public final class MailboxGpuPool {
 		this.worldHeight = 0;
 		this.outputWidth = 0;
 		this.outputHeight = 0;
-	}
-
-	private static void destroyImage(VulkanDevice device, long image, long allocation, long view) {
-		if (view != 0L) {
-			VK10.vkDestroyImageView(device.vkDevice(), view, null);
-		}
-		if (image != 0L) {
-			Vma.vmaDestroyImage(device.vma(), image, allocation);
-		}
-	}
-
-	private static long[] createImage(
-			VulkanDevice device,
-			MemoryStack stack,
-			int width,
-			int height,
-			int vkFormat,
-			int usage,
-			int[] sharedQueueFamilies,
-			String label) {
-		VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
-				.sType$Default()
-				.imageType(VK10.VK_IMAGE_TYPE_2D)
-				.format(vkFormat)
-				.mipLevels(1)
-				.arrayLayers(1)
-				.samples(VK10.VK_SAMPLE_COUNT_1_BIT)
-				.tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-				.usage(usage)
-				.initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
-		if (sharedQueueFamilies != null && sharedQueueFamilies.length >= 2) {
-			imageInfo.sharingMode(VK10.VK_SHARING_MODE_CONCURRENT).pQueueFamilyIndices(stack.ints(sharedQueueFamilies));
-		} else {
-			imageInfo.sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
-		}
-		imageInfo.extent().width(width).height(height).depth(1);
-
-		VmaAllocationCreateInfo allocInfo =
-				VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-
-		LongBuffer pImage = stack.mallocLong(1);
-		PointerBuffer pAlloc = stack.mallocPointer(1);
-		int res = Vma.vmaCreateImage(device.vma(), imageInfo, allocInfo, pImage, pAlloc, null);
-		if (res != VK10.VK_SUCCESS) {
-			throw new IllegalStateException("vmaCreateImage failed for " + label + ": VkResult=" + res);
-		}
-		long image = pImage.get(0);
-		long allocation = pAlloc.get(0);
-
-		VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
-				.sType$Default()
-				.image(image)
-				.viewType(VK10.VK_IMAGE_VIEW_TYPE_2D)
-				.format(vkFormat);
-		viewInfo.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-
-		LongBuffer pView = stack.mallocLong(1);
-		int viewRes = VK10.vkCreateImageView(device.vkDevice(), viewInfo, null, pView);
-		if (viewRes != VK10.VK_SUCCESS) {
-			throw new IllegalStateException("vkCreateImageView failed for " + label + ": VkResult=" + viewRes);
-		}
-		return new long[] {image, allocation, pView.get(0)};
-	}
-
-	private static void fillGeneralBarrier(VkImageMemoryBarrier barrier, long image) {
-		barrier.sType$Default()
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(image)
-				.srcAccessMask(0)
-				.dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT
-						| VK10.VK_ACCESS_SHADER_WRITE_BIT
-						| VK10.VK_ACCESS_TRANSFER_READ_BIT
-						| VK10.VK_ACCESS_TRANSFER_WRITE_BIT);
-		barrier.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
 	}
 }
