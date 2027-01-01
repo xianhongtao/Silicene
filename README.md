@@ -1,20 +1,22 @@
 # Silicene
 
-面向原生 Vulkan 的 Minecraft 异步重投影模组。
+English | [简体中文](docs/README.zh_CN.md)
 
-## 效果对比
+An asynchronous reprojection mod for native Vulkan Minecraft.
 
-原生渲染锁 **10 FPS**：
+## Comparison
 
-| Silicene 关闭（原生 10 FPS） | Silicene 开启（10 FPS + 异步重投影） |
+Native rendering capped at **10 FPS**:
+
+| Silicene OFF (Native 10 FPS) | Silicene ON (10 FPS + Async Reprojection) |
 | :---: | :---: |
 | ![Silicene OFF](docs/silicene_off_10fps.gif) | ![Silicene ON](docs/silicene_on_10fps.gif) |
 
-## 功能特性
+## Features
 
-利用异步重投影技术，为性能受限的设备提供类原生高帧率体验。
+Uses asynchronous reprojection to deliver a near-native high-framerate experience on performance-constrained hardware.
 
-## 构建
+## Build
 
 ```bash
 ./gradlew build
