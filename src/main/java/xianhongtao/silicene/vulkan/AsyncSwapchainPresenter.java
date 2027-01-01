@@ -470,7 +470,12 @@ public final class AsyncSwapchainPresenter {
 	}
 
 	private static CameraPose resolvePresentPose(FrameContext ctx, CameraPose renderPose) {
-		CameraPose presentPose = ctx.guiOpen() ? renderPose : ctx.poseSampler().getLatestPose();
+		if (ctx.guiOpen()) {
+			return renderPose;
+		}
+		CameraPose presentPose = Silicene.getConfig().isSixDofEnabled()
+				? ctx.poseSampler().samplePresentPose()
+				: ctx.poseSampler().getLatestPose();
 		return presentPose != null ? presentPose : renderPose;
 	}
 

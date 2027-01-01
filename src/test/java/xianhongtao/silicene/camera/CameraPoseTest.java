@@ -178,6 +178,33 @@ final class CameraPoseTest {
 	}
 
 	@Test
+	void cameraPreRotationSuppressesOvershootOnAbruptStopAndDeceleration() {
+		CameraPreRotation predictor = new CameraPreRotation();
+		long t0 = 2_000_000_000L;
+		predictor.recordMeasuredFrameAgeNanos(50_000_000L, t0);
+
+		// Fast flick at 500 deg/s for 10 ms.
+		for (int ms = 0; ms < 10; ms++) {
+			predictor.recordDelta(0.5f, 0.0f, t0 + ms * 1_000_000L);
+		}
+		CameraPreRotation.Offset peak = predictor.computeOffset(t0 + 9_000_000L, 1.0f);
+		assertTrue(peak.yawDeltaDeg() > 20.0f, "Expected strong peak flick pre-rotation, got " + peak.yawDeltaDeg());
+
+		// Rapid braking: mouse slows to 50 deg/s for 7 ms (ms = 10..16).
+		for (int ms = 10; ms <= 16; ms++) {
+			predictor.recordDelta(0.05f, 0.0f, t0 + ms * 1_000_000L);
+		}
+		CameraPreRotation.Offset braking = predictor.computeOffset(t0 + 16_000_000L, 1.0f);
+		assertTrue(
+				braking.yawDeltaDeg() < 1.0f,
+				"Expected quadratic braking to suppress overshoot below 1 deg, got " + braking.yawDeltaDeg());
+
+		// Full abrupt stop: 5 ms of silence must snap pre-rotation cleanly to zero.
+		CameraPreRotation.Offset stopped = predictor.computeOffset(t0 + 21_000_000L, 1.0f);
+		assertEquals(0.0f, stopped.yawDeltaDeg(), 1e-5f);
+	}
+
+	@Test
 	void relativeTranslationPreservesPrecisionAtHighWorldCoordinates() {
 		double base = 10_000_000.0;
 		CameraPose src =

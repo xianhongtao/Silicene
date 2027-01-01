@@ -103,6 +103,11 @@ public abstract class MinecraftMixin {
 		}
 	}
 
+	@Inject(method = "tick", at = @At("TAIL"))
+	private void silicene$onClientTick(CallbackInfo ci) {
+		Silicene.getController().onClientTick((Minecraft) (Object) this);
+	}
+
 	@Inject(method = "setCameraEntity", at = @At("TAIL"))
 	private void silicene$onSetCameraEntity(Entity entity, CallbackInfo ci) {
 		Silicene.getController().onCameraEntityChanged();

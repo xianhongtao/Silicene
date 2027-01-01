@@ -212,6 +212,22 @@ public final class ReprojectionController {
 		}
 	}
 
+	public void onClientTick(Minecraft mc) {
+		if (mc.level == null
+				|| mc.gameRenderer == null
+				|| !mc.options.getCameraType().isFirstPerson()) {
+			return;
+		}
+		net.minecraft.world.entity.Entity camEntity = mc.getCameraEntity();
+		if (camEntity == null) {
+			camEntity = mc.player;
+		}
+		if (camEntity != null) {
+			Vec3 eyePos = camEntity.getEyePosition();
+			this.poseSampler.recordTickPosition(eyePos.x, eyePos.y, eyePos.z, System.nanoTime());
+		}
+	}
+
 	public void onCameraEntityChanged() {
 		this.poseSampler.incrementContinuityEpoch();
 		this.cameraPreRotation.reset();

@@ -14,6 +14,8 @@ public final class CameraPreRotation {
 	public static final float MAX_FRAME_AGE_SEC = 0.250f;
 	public static final long WINDOW_NANOS = 16_000_000L; // 16 ms steady velocity horizon
 	public static final long FAST_WINDOW_NANOS = 6_000_000L; // 6 ms rapid flick / stop horizon
+	public static final long STOP_SILENCE_START_NANOS = 2_000_000L; // begin tapering after 2 ms silence
+	public static final long STOP_SILENCE_FULL_NANOS = 5_000_000L; // zero out after 5 ms silence
 	public static final long IDLE_RESET_NANOS = 24_000_000L; // full stop reset after 24 ms without movement
 	private static final float MIN_EFFECTIVE_SPAN_SEC = 0.004f;
 	private static final long MEASURED_AGE_STALE_NANOS = 500_000_000L;
@@ -142,8 +144,8 @@ public final class CameraPreRotation {
 			return Offset.ZERO;
 		}
 
-		this.smoothedYawVelDegPerSec = updateAxisFromWindow(this.smoothedYawVelDegPerSec, yawWin);
-		this.smoothedPitchVelDegPerSec = updateAxisFromWindow(this.smoothedPitchVelDegPerSec, pitchWin);
+		this.smoothedYawVelDegPerSec = updateAxisFromWindow(this.smoothedYawVelDegPerSec, yawWin, nowNanos);
+		this.smoothedPitchVelDegPerSec = updateAxisFromWindow(this.smoothedPitchVelDegPerSec, pitchWin, nowNanos);
 
 		float leadSec = getEffectiveLeadTimeSec(nowNanos);
 		float scale = strengthFactor * leadSec;
@@ -164,6 +166,7 @@ public final class CameraPreRotation {
 			float sumFast,
 			int countFast,
 			float spanFastSec,
+			long newestTimeNanos,
 			boolean reversedWithinWindow) {}
 
 	private AxisWindow collectAxisWindow(long nowNanos, long cutoffLong, long cutoffFast, boolean isYaw) {
@@ -171,6 +174,7 @@ public final class CameraPreRotation {
 		float sumLong = 0.0f;
 		int countLong = 0;
 		long oldestLongTime = nowNanos;
+		long newestTimeNanos = 0L;
 		boolean hadOlderBeforeCutoff = false;
 		boolean reversedWithinWindow = false;
 		float activeSign = 0.0f;
@@ -193,6 +197,7 @@ public final class CameraPreRotation {
 			float sign = Math.signum(delta);
 			if (activeSign == 0.0f) {
 				activeSign = sign;
+				newestTimeNanos = ts;
 			} else if (sign != activeSign) {
 				// Stop accumulating past a direction reversal so old opposite-sign motion cannot cancel a fresh flick.
 				reversedWithinWindow = true;
@@ -218,30 +223,56 @@ public final class CameraPreRotation {
 				? (FAST_WINDOW_NANOS * 1.0e-9f)
 				: clamp((nowNanos - oldestFastTime) * 1.0e-9f, MIN_EFFECTIVE_SPAN_SEC, FAST_WINDOW_NANOS * 1.0e-9f);
 
-		return new AxisWindow(sumLong, countLong, longSpanSec, sumFast, countFast, fastSpanSec, reversedWithinWindow);
+		return new AxisWindow(
+				sumLong,
+				countLong,
+				longSpanSec,
+				sumFast,
+				countFast,
+				fastSpanSec,
+				newestTimeNanos,
+				reversedWithinWindow);
 	}
 
-	private static float updateAxisFromWindow(float prevSmoothed, AxisWindow win) {
-		if (win.countLong == 0) {
+	private static float updateAxisFromWindow(float prevSmoothed, AxisWindow win, long nowNanos) {
+		if (win.countLong == 0 || win.countFast == 0) {
 			return 0.0f;
 		}
-		if (win.countFast == 0) {
-			// Mouse stopped moving on this axis for >= 6 ms: damp aggressively to avoid trailing-edge overshoot.
-			return prevSmoothed * 0.25f;
+		long tailSilenceNanos = Math.max(0L, nowNanos - win.newestTimeNanos);
+		if (tailSilenceNanos >= STOP_SILENCE_FULL_NANOS) {
+			// Mouse has been silent on this axis for >= 5 ms: snap immediately to zero to prevent stop overshoot.
+			return 0.0f;
 		}
+		float silenceGain = 1.0f;
+		if (tailSilenceNanos > STOP_SILENCE_START_NANOS) {
+			silenceGain = (float) (STOP_SILENCE_FULL_NANOS - tailSilenceNanos)
+					/ (float) (STOP_SILENCE_FULL_NANOS - STOP_SILENCE_START_NANOS);
+		}
+
 		float velLong = win.sumLong / win.spanLongSec;
 		float velFast = win.sumFast / win.spanFastSec;
 
 		// Direction reversal guard: snap immediately to the new direction so opposite-side black bars never form.
 		if (win.reversedWithinWindow
 				|| (prevSmoothed != 0.0f && velFast != 0.0f && Math.signum(velFast) != Math.signum(prevSmoothed))) {
-			return velFast;
+			return velFast * silenceGain;
 		}
-		// Accelerating flick: weight the 6 ms horizon heavily so pre-rotation catches up immediately.
-		boolean accelerating = Math.abs(velFast) > Math.abs(velLong);
-		float target = accelerating ? (0.65f * velFast + 0.35f * velLong) : (0.50f * velFast + 0.50f * velLong);
-		float alpha = accelerating ? 0.85f : 0.75f;
-		return prevSmoothed * (1.0f - alpha) + target * alpha;
+
+		float absFast = Math.abs(velFast);
+		float absLong = Math.abs(velLong);
+		if (absFast < absLong && absLong > 1.0e-3f) {
+			// Mouse is actively braking/decelerating: suppress prediction super-linearly by (velFast/velLong)
+			// and snap downward immediately so prevSmoothed never drags pre-rotation past the stop point.
+			float brakeRatio = absFast / absLong;
+			float damped = velFast * brakeRatio * silenceGain;
+			return (Math.abs(damped) < Math.abs(prevSmoothed)) ? damped : (prevSmoothed * 0.25f + damped * 0.75f);
+		}
+
+		// Steady pan or accelerating flick: weight the 6 ms horizon heavily so pre-rotation catches up quickly.
+		float target = (0.65f * velFast + 0.35f * velLong) * silenceGain;
+		float alpha = 0.85f;
+		float blended = prevSmoothed * (1.0f - alpha) + target * alpha;
+		return (silenceGain < 1.0f && Math.abs(target) < Math.abs(blended)) ? target : blended;
 	}
 
 	public synchronized void reset() {

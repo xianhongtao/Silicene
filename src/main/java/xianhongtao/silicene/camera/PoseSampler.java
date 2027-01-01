@@ -16,6 +16,7 @@ public final class PoseSampler {
 	private final AtomicReference<CameraPose> worldRenderPose = new AtomicReference<>();
 	private final AtomicLong sequence = new AtomicLong();
 	private final AtomicLong continuityEpoch = new AtomicLong(1L);
+	private final TickTrajectoryBuffer trajectoryBuffer = new TickTrajectoryBuffer();
 
 	private volatile boolean rawInputActive;
 
@@ -45,7 +46,47 @@ public final class PoseSampler {
 	}
 
 	public long incrementContinuityEpoch() {
-		return this.continuityEpoch.incrementAndGet();
+		long next = this.continuityEpoch.incrementAndGet();
+		this.trajectoryBuffer.reset(next);
+		return next;
+	}
+
+	public void recordTickPosition(double x, double y, double z, long timestampNanos) {
+		this.trajectoryBuffer.recordTick(x, y, z, timestampNanos, this.continuityEpoch.get());
+	}
+
+	/**
+	 * Samples the async presentation pose at {@code nowNanos}, substituting the smoothed
+	 * {@link TickTrajectoryBuffer} position when at least two keyframes exist in the current epoch.
+	 */
+	public CameraPose samplePresentPose(long nowNanos) {
+		CameraPose latest = this.latestPose.get();
+		if (latest == null) {
+			return null;
+		}
+		TickTrajectoryBuffer.Sample sample =
+				this.trajectoryBuffer.sampleForAsyncConsumer(nowNanos, latest.continuityEpoch());
+		if (!sample.valid()) {
+			return latest;
+		}
+		return new CameraPose(
+				latest.yawDeg(),
+				latest.pitchDeg(),
+				latest.rollDeg(),
+				latest.fovYDeg(),
+				latest.aspect(),
+				latest.timestampNanos(),
+				latest.sequence(),
+				sample.x(),
+				sample.y(),
+				sample.z(),
+				latest.viewRotMatrix(),
+				latest.projMatrix(),
+				latest.continuityEpoch());
+	}
+
+	public CameraPose samplePresentPose() {
+		return samplePresentPose(System.nanoTime());
 	}
 
 	public CameraPose updateLatestPose(float yawDeg, float pitchDeg, float rollDeg, float fovYDeg, float aspect) {
@@ -236,7 +277,8 @@ public final class PoseSampler {
 
 	public void clear() {
 		this.worldRenderPose.set(null);
-		this.continuityEpoch.incrementAndGet();
+		long next = this.continuityEpoch.incrementAndGet();
+		this.trajectoryBuffer.reset(next);
 		synchronized (this.lock) {
 			this.hasAnchor = false;
 			this.anchorYawDeg = 0.0f;
