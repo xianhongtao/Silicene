@@ -14,7 +14,6 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 	public static final Identifier HORIZONTAL_OVERSCAN_ID = Silicene.id("horizontal_overscan");
 	public static final Identifier VERTICAL_OVERSCAN_ID = Silicene.id("vertical_overscan");
 	public static final Identifier PREDICTION_STRENGTH_ID = Silicene.id("prediction_strength");
-	public static final Identifier SIX_DOF_ENABLED_ID = Silicene.id("six_dof_enabled");
 
 	private static final ControlValueFormatter OVERSCAN_FORMATTER = value -> value <= 0
 			? Component.translatable("silicene.option.overscan.off")
@@ -93,13 +92,6 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 										.setStorageHandler(saveHandler)
 										.setBinding(
 												config::setPredictionStrengthPercent,
-												config::getPredictionStrengthPercent))
-								.addOption(builder.createBooleanOption(SIX_DOF_ENABLED_ID)
-										.setName(Component.translatable("silicene.option.six_dof"))
-										.setTooltip(Component.translatable("silicene.option.six_dof.tooltip"))
-										.setDefaultValue(false)
-										.setEnabledProvider(state -> state.readBooleanOption(ENABLED_ID), ENABLED_ID)
-										.setStorageHandler(saveHandler)
-										.setBinding(config::setSixDofEnabled, config::isSixDofEnabled))));
+												config::getPredictionStrengthPercent))));
 	}
 }

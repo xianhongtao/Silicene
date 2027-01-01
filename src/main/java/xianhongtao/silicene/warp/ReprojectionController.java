@@ -43,7 +43,7 @@ import xianhongtao.silicene.vulkan.HandMaskDilatePipeline;
 import xianhongtao.silicene.vulkan.MailboxGpuPool;
 import xianhongtao.silicene.vulkan.OffscreenLayerTargets;
 import xianhongtao.silicene.vulkan.RenderPearlBridge;
-import xianhongtao.silicene.vulkan.ReprojectionComputePipeline;
+import xianhongtao.silicene.vulkan.Reprojection6DofPipeline;
 
 import java.util.Optional;
 
@@ -63,7 +63,7 @@ public final class ReprojectionController {
 	private final RawMouseBridge rawMouse;
 	private final IrisCompatBridge irisCompat = new IrisCompatBridge();
 	private final OffscreenLayerTargets targets = new OffscreenLayerTargets();
-	private final ReprojectionComputePipeline syncPipeline = new ReprojectionComputePipeline();
+	private final Reprojection6DofPipeline syncPipeline = new Reprojection6DofPipeline();
 	private final HandMaskDilatePipeline handMaskPipeline = new HandMaskDilatePipeline();
 	private final FrameMailbox mailbox = new FrameMailbox();
 	private final MailboxGpuPool mailboxPool = new MailboxGpuPool();
@@ -454,7 +454,7 @@ public final class ReprojectionController {
 		encoder.clearColorTexture(this.targets.hudTarget().getColorTexture(), TRANSPARENT_CLEAR);
 		if (this.irisCompat.isShaderPackInUse()) {
 			captureIrisDepthAndMask(device, vkEncoder, mainTarget.width, mainTarget.height);
-		} else if (!this.depthReadyThisFrame && config.isSixDofEnabled()) {
+		} else if (!this.depthReadyThisFrame) {
 			captureVanillaDepthNoHandFallback(device, vkEncoder, mainTarget);
 		}
 
@@ -943,7 +943,7 @@ public final class ReprojectionController {
 		this.activeAsyncWriteSlot = -1;
 		FrameMailbox.Slot slot = this.mailbox.getSlot(writeSlot);
 
-		boolean copyDepth = this.depthReadyThisFrame && config.isSixDofEnabled();
+		boolean copyDepth = this.depthReadyThisFrame;
 		if (this.hudDrawnThisFrame || this.handMaskReadyThisFrame || copyDepth) {
 			VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
 			this.mailboxPool.recordCopyOverlaysIntoSlot(
@@ -984,7 +984,7 @@ public final class ReprojectionController {
 			return;
 		}
 		VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
-		this.syncPipeline.recordDispatch(
+		this.syncPipeline.recordDispatchSync(
 				device,
 				cmdBuf,
 				this.targets,
@@ -993,7 +993,6 @@ public final class ReprojectionController {
 				renderPose,
 				presentPose,
 				this.hudDrawnThisFrame,
-				false,
 				this.handMaskReadyThisFrame);
 		VK10.vkEndCommandBuffer(cmdBuf);
 		vkEncoder.execute(cmdBuf);

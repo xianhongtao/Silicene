@@ -51,7 +51,7 @@ public final class FrameMailbox {
 		public volatile long worldDepthAllocation;
 		public volatile long worldDepthImageView;
 
-		Slot(int index) {
+		public Slot(int index) {
 			this.index = index;
 		}
 

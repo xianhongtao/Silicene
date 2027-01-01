@@ -142,14 +142,6 @@ public final class SiliceneConfig {
 		this.data.predictionStrengthPercent = clampPrediction(predictionStrengthPercent);
 	}
 
-	public boolean isSixDofEnabled() {
-		return this.data.sixDofEnabled;
-	}
-
-	public void setSixDofEnabled(boolean sixDofEnabled) {
-		this.data.sixDofEnabled = sixDofEnabled;
-	}
-
 	public Path getConfigPath() {
 		return this.configPath;
 	}
@@ -177,9 +169,6 @@ public final class SiliceneConfig {
 
 		@SerializedName("predictionStrengthPercent")
 		int predictionStrengthPercent = DEFAULT_PREDICTION_PERCENT;
-
-		@SerializedName("sixDofEnabled")
-		boolean sixDofEnabled = false;
 
 		void clamp() {
 			this.horizontalOverscanPercent = clampOverscan(this.horizontalOverscanPercent);

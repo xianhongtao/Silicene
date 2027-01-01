@@ -23,7 +23,6 @@ import xianhongtao.silicene.vulkan.AsyncSwapchainPresenter;
 import xianhongtao.silicene.vulkan.MailboxGpuPool;
 import xianhongtao.silicene.vulkan.RenderPearlBridge;
 import xianhongtao.silicene.vulkan.Reprojection6DofPipeline;
-import xianhongtao.silicene.vulkan.ReprojectionComputePipeline;
 
 import java.nio.LongBuffer;
 import java.util.Locale;
@@ -47,7 +46,6 @@ public final class AsyncReprojectionThread {
 	private final PoseSampler poseSampler;
 	private final FrameMailbox mailbox;
 	private final MailboxGpuPool gpuPool;
-	private final ReprojectionComputePipeline[] pipelines = new ReprojectionComputePipeline[FRAMES_IN_FLIGHT];
 	private final Reprojection6DofPipeline[] pipelines6Dof = new Reprojection6DofPipeline[FRAMES_IN_FLIGHT];
 	private final AsyncSwapchainPresenter presenter = new AsyncSwapchainPresenter();
 	private final ReprojectionTelemetry telemetry = new ReprojectionTelemetry();
@@ -84,7 +82,6 @@ public final class AsyncReprojectionThread {
 		this.mailbox = mailbox;
 		this.gpuPool = gpuPool;
 		for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-			this.pipelines[i] = new ReprojectionComputePipeline();
 			this.pipelines6Dof[i] = new Reprojection6DofPipeline();
 		}
 	}
@@ -158,7 +155,6 @@ public final class AsyncReprojectionThread {
 
 	private void initVulkanObjects(VulkanDevice device) {
 		for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-			this.pipelines[i].init(device);
 			this.pipelines6Dof[i].init(device);
 		}
 
@@ -313,7 +309,6 @@ public final class AsyncReprojectionThread {
 					this.frameFences[f],
 					this.acquireFences[f],
 					this.renderFinishedSemaphores[f],
-					this.pipelines[f],
 					this.pipelines6Dof[f],
 					this.gpuPool,
 					this.mailbox,
@@ -394,7 +389,6 @@ public final class AsyncReprojectionThread {
 				if (this.renderFinishedSemaphores[i] != 0L) {
 					VK10.vkDestroySemaphore(vkDev.vkDevice(), this.renderFinishedSemaphores[i], null);
 				}
-				this.pipelines[i].destroy(vkDev);
 				this.pipelines6Dof[i].destroy(vkDev);
 			}
 			if (this.commandPool != 0L) {

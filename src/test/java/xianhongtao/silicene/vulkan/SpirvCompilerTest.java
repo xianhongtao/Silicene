@@ -7,11 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SpirvCompilerTest {
 	@Test
-	void compilesReproject3DofComputeShaderToValidSpirv() {
-		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/reproject_3dof.comp"));
-	}
-
-	@Test
 	void compilesCaptureDepthMaskComputeShaderToValidSpirv() {
 		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/capture_depth_mask.comp"));
 	}

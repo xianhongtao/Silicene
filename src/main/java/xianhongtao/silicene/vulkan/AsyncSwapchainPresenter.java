@@ -64,7 +64,6 @@ public final class AsyncSwapchainPresenter {
 			long frameFence,
 			long acquireFence,
 			long finishedSemaphore,
-			ReprojectionComputePipeline pipeline,
 			Reprojection6DofPipeline pipeline6Dof,
 			MailboxGpuPool gpuPool,
 			FrameMailbox mailbox,
@@ -170,7 +169,7 @@ public final class AsyncSwapchainPresenter {
 						renderPose,
 						presentPose,
 						ctx.gpuPool().asyncOutputImageView(f),
-						ReprojectionComputePipeline.FLAG_FLIP_Y_OUTPUT);
+						Reprojection6DofPipeline.FLAG_FLIP_Y_OUTPUT);
 
 				recordCopyToSwapImage(
 						ctx.cmdBuf(), stack, ctx.gpuPool().asyncOutputImage(f), vkImportedImg, copyW, copyH);
@@ -324,8 +323,8 @@ public final class AsyncSwapchainPresenter {
 					if (renderPose != null && presentPose != null && slot.worldImageView != 0L) {
 						boolean swapRB = (swapFormat == VK10.VK_FORMAT_B8G8R8A8_UNORM
 								|| swapFormat == VK10.VK_FORMAT_B8G8R8A8_SRGB);
-						int extraFlags = ReprojectionComputePipeline.FLAG_FLIP_Y_OUTPUT
-								| (swapRB ? ReprojectionComputePipeline.FLAG_SWAP_RB : 0);
+						int extraFlags = Reprojection6DofPipeline.FLAG_FLIP_Y_OUTPUT
+								| (swapRB ? Reprojection6DofPipeline.FLAG_SWAP_RB : 0);
 						int copyW = Math.min(slot.width, swapW);
 						int copyH = Math.min(slot.height, swapH);
 						int f = ctx.frameSlot();
@@ -425,48 +424,17 @@ public final class AsyncSwapchainPresenter {
 			CameraPose presentPose,
 			long outputView,
 			int extraFlags) {
-		boolean use6Dof = Silicene.getConfig().isSixDofEnabled()
-				&& ctx.pipeline6Dof() != null
-				&& ctx.pipeline6Dof().isInitialized()
-				&& slot.hasDepth
-				&& slot.worldDepthImageView != 0L
-				&& renderPose.has6DofMatrices()
-				&& hasSignificantTranslation(renderPose, presentPose);
-		if (use6Dof) {
-			ctx.pipeline6Dof()
-					.recordDispatchRaw(
-							dev, ctx.cmdBuf(), slot, historySlot, outputView, renderPose, presentPose, extraFlags);
-			return true;
+		if (ctx.pipeline6Dof() == null
+				|| !ctx.pipeline6Dof().isInitialized()
+				|| !slot.hasDepth
+				|| slot.worldDepthImageView == 0L
+				|| !renderPose.has6DofMatrices()) {
+			return false;
 		}
-		ctx.pipeline()
+		ctx.pipeline6Dof()
 				.recordDispatchRaw(
-						dev,
-						ctx.cmdBuf(),
-						slot.worldImageView,
-						slot.hudImageView,
-						slot.hudImageView,
-						slot.handMaskImageView,
-						outputView,
-						slot.width,
-						slot.height,
-						slot.overscanScaleX,
-						slot.overscanScaleY,
-						slot.cropOffsetX,
-						slot.cropOffsetY,
-						renderPose,
-						presentPose,
-						slot.hasHud,
-						false,
-						slot.hasHandMask,
-						extraFlags);
-		return false;
-	}
-
-	private static boolean hasSignificantTranslation(CameraPose srcPose, CameraPose dstPose) {
-		double dx = srcPose.posX() - dstPose.posX();
-		double dy = srcPose.posY() - dstPose.posY();
-		double dz = srcPose.posZ() - dstPose.posZ();
-		return (dx * dx + dy * dy + dz * dz) >= 1.0e-8;
+						dev, ctx.cmdBuf(), slot, historySlot, outputView, renderPose, presentPose, extraFlags);
+		return true;
 	}
 
 	private static CameraPose resolvePresentPose(FrameContext ctx, CameraPose renderPose) {

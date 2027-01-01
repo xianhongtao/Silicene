@@ -1,5 +1,6 @@
 package xianhongtao.silicene.vulkan;
 
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -12,26 +13,19 @@ import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorBufferInfo;
 import org.lwjgl.vulkan.VkDescriptorImageInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolSize;
 import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
-import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
-import org.lwjgl.vulkan.VkImageCreateInfo;
+import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
-import org.lwjgl.vulkan.VkImageViewCreateInfo;
-import org.lwjgl.vulkan.VkMemoryBarrier;
-import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
-import org.lwjgl.vulkan.VkPushConstantRange;
-import org.lwjgl.vulkan.VkSamplerCreateInfo;
-import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 import xianhongtao.silicene.camera.CameraEffects;
 import xianhongtao.silicene.camera.CameraPose;
 import xianhongtao.silicene.warp.FrameMailbox;
+import xianhongtao.silicene.warp.OverscanController;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
@@ -153,6 +147,7 @@ public final class Reprojection6DofPipeline {
 	private final Matrix4f histInvViewProjScratch = new Matrix4f();
 	private final Vector3f deltaPosScratch = new Vector3f();
 	private final Vector3f histDeltaPosScratch = new Vector3f();
+	private final FrameMailbox.Slot syncSlotScratch = new FrameMailbox.Slot(-1);
 
 	public boolean isInitialized() {
 		return this.splatPipeline != 0L
@@ -172,65 +167,71 @@ public final class Reprojection6DofPipeline {
 		byte[] compSpirv = SpirvCompiler.compileComputeResource(COMPOSITE_SHADER);
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			this.splatShaderModule = createShaderModule(device, stack, splatSpirv);
-			this.initShaderModule = createShaderModule(device, stack, initSpirv);
-			this.jfaShaderModule = createShaderModule(device, stack, jfaSpirv);
-			this.compositeShaderModule = createShaderModule(device, stack, compSpirv);
+			this.splatShaderModule = VkComputeHelper.createShaderModule(device, stack, splatSpirv);
+			this.initShaderModule = VkComputeHelper.createShaderModule(device, stack, initSpirv);
+			this.jfaShaderModule = VkComputeHelper.createShaderModule(device, stack, jfaSpirv);
+			this.compositeShaderModule = VkComputeHelper.createShaderModule(device, stack, compSpirv);
 
-			this.linearSampler = createSampler(device, stack, VK10.VK_FILTER_LINEAR);
-			this.nearestSampler = createSampler(device, stack, VK10.VK_FILTER_NEAREST);
+			this.linearSampler = VkComputeHelper.createSampler(device, stack, VK10.VK_FILTER_LINEAR);
+			this.nearestSampler = VkComputeHelper.createSampler(device, stack, VK10.VK_FILTER_NEAREST);
 
 			// Pass 1 (splat): 0=UBO, 1=worldDepth, 2=worldMask, 3=targetDepth SSBO; 4B push constant
 			VkDescriptorSetLayoutBinding.Buffer splatBindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
-			bind(splatBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-			bind(splatBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(splatBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(splatBindings, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-			this.splatSetLayout = createSetLayout(device, stack, splatBindings);
-			this.splatPipelineLayout = createPipelineLayout(device, stack, this.splatSetLayout, PUSH_INT_SIZE);
-			this.splatPipeline = createComputePipeline(device, stack, this.splatPipelineLayout, this.splatShaderModule);
+			VkComputeHelper.bind(splatBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+			VkComputeHelper.bind(splatBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(splatBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(splatBindings, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			this.splatSetLayout = VkComputeHelper.createSetLayout(device, stack, splatBindings);
+			this.splatPipelineLayout =
+					VkComputeHelper.createPipelineLayout(device, stack, this.splatSetLayout, PUSH_INT_SIZE);
+			this.splatPipeline = VkComputeHelper.createComputePipeline(
+					device, stack, this.splatPipelineLayout, this.splatShaderModule);
 
 			// Pass 2 (init): 0=UBO, 1..6=curr/hist color/depth/mask, 7..8=SSBOs, 9..12=cleanWorld/jfaA/jfaB/barrier
 			VkDescriptorSetLayoutBinding.Buffer initBindings = VkDescriptorSetLayoutBinding.calloc(13, stack);
-			bind(initBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+			VkComputeHelper.bind(initBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 			for (int i = 1; i <= 6; i++) {
-				bind(initBindings, i, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+				VkComputeHelper.bind(initBindings, i, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 			}
-			bind(initBindings, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-			bind(initBindings, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			VkComputeHelper.bind(initBindings, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			VkComputeHelper.bind(initBindings, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 			for (int i = 9; i <= 12; i++) {
-				bind(initBindings, i, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+				VkComputeHelper.bind(initBindings, i, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 			}
-			this.initSetLayout = createSetLayout(device, stack, initBindings);
-			this.initPipelineLayout = createPipelineLayout(device, stack, this.initSetLayout, 0);
-			this.initPipeline = createComputePipeline(device, stack, this.initPipelineLayout, this.initShaderModule);
+			this.initSetLayout = VkComputeHelper.createSetLayout(device, stack, initBindings);
+			this.initPipelineLayout = VkComputeHelper.createPipelineLayout(device, stack, this.initSetLayout, 0);
+			this.initPipeline = VkComputeHelper.createComputePipeline(
+					device, stack, this.initPipelineLayout, this.initShaderModule);
 
 			// Pass 3 (jfa): 0=UBO, 1=jfaSeedIn, 2=jfaBarrier, 3=jfaSeedOut; 4B push constant
 			VkDescriptorSetLayoutBinding.Buffer jfaBindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
-			bind(jfaBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-			bind(jfaBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(jfaBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(jfaBindings, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-			this.jfaSetLayout = createSetLayout(device, stack, jfaBindings);
-			this.jfaPipelineLayout = createPipelineLayout(device, stack, this.jfaSetLayout, PUSH_INT_SIZE);
-			this.jfaPipeline = createComputePipeline(device, stack, this.jfaPipelineLayout, this.jfaShaderModule);
+			VkComputeHelper.bind(jfaBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+			VkComputeHelper.bind(jfaBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(jfaBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(jfaBindings, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+			this.jfaSetLayout = VkComputeHelper.createSetLayout(device, stack, jfaBindings);
+			this.jfaPipelineLayout =
+					VkComputeHelper.createPipelineLayout(device, stack, this.jfaSetLayout, PUSH_INT_SIZE);
+			this.jfaPipeline =
+					VkComputeHelper.createComputePipeline(device, stack, this.jfaPipelineLayout, this.jfaShaderModule);
 
 			// Pass 4 (composite + temporal fade + HUD): 0=UBO, 1=cleanWorld, 2=jfaSeedFinal, 3=prevTemp, 4=hud,
 			// 5=currTemp, 6=output, 7=targetDepth, 8=histTargetDepth
 			VkDescriptorSetLayoutBinding.Buffer compBindings = VkDescriptorSetLayoutBinding.calloc(9, stack);
-			bind(compBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-			bind(compBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(compBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(compBindings, 3, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(compBindings, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			bind(compBindings, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-			bind(compBindings, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-			bind(compBindings, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-			bind(compBindings, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-			this.compositeSetLayout = createSetLayout(device, stack, compBindings);
-			this.compositePipelineLayout = createPipelineLayout(device, stack, this.compositeSetLayout, 0);
-			this.compositePipeline =
-					createComputePipeline(device, stack, this.compositePipelineLayout, this.compositeShaderModule);
+			VkComputeHelper.bind(compBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+			VkComputeHelper.bind(compBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(compBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(compBindings, 3, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(compBindings, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+			VkComputeHelper.bind(compBindings, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+			VkComputeHelper.bind(compBindings, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+			VkComputeHelper.bind(compBindings, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			VkComputeHelper.bind(compBindings, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			this.compositeSetLayout = VkComputeHelper.createSetLayout(device, stack, compBindings);
+			this.compositePipelineLayout =
+					VkComputeHelper.createPipelineLayout(device, stack, this.compositeSetLayout, 0);
+			this.compositePipeline = VkComputeHelper.createComputePipeline(
+					device, stack, this.compositePipelineLayout, this.compositeShaderModule);
 
 			// Descriptor pool for 6 sets: splatCurr, splatHist, init, jfaAtoB, jfaBtoA, composite
 			VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(4, stack);
@@ -247,7 +248,8 @@ public final class Reprojection6DofPipeline {
 					.maxSets(6)
 					.pPoolSizes(poolSizes);
 			LongBuffer pPool = stack.mallocLong(1);
-			checkVk(VK10.vkCreateDescriptorPool(device.vkDevice(), poolInfo, null, pPool), "vkCreateDescriptorPool");
+			VkComputeHelper.checkVk(
+					VK10.vkCreateDescriptorPool(device.vkDevice(), poolInfo, null, pPool), "vkCreateDescriptorPool");
 			this.descriptorPool = pPool.get(0);
 
 			VkDescriptorSetAllocateInfo allocInfo = VkDescriptorSetAllocateInfo.calloc(stack)
@@ -261,7 +263,8 @@ public final class Reprojection6DofPipeline {
 							this.jfaSetLayout,
 							this.compositeSetLayout));
 			LongBuffer pSets = stack.mallocLong(6);
-			checkVk(VK10.vkAllocateDescriptorSets(device.vkDevice(), allocInfo, pSets), "vkAllocateDescriptorSets");
+			VkComputeHelper.checkVk(
+					VK10.vkAllocateDescriptorSets(device.vkDevice(), allocInfo, pSets), "vkAllocateDescriptorSets");
 			this.splatCurrSet = pSets.get(0);
 			this.splatHistSet = pSets.get(1);
 			this.initSet = pSets.get(2);
@@ -286,7 +289,7 @@ public final class Reprojection6DofPipeline {
 		long sizeBytes = (long) outputWidth * (long) outputHeight * 4L;
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long[] td = createDeviceBuffer(
+			long[] td = VkComputeHelper.createDeviceBuffer(
 					device,
 					stack,
 					sizeBytes,
@@ -295,7 +298,7 @@ public final class Reprojection6DofPipeline {
 			this.targetDepthBuffer = td[0];
 			this.targetDepthAllocation = td[1];
 
-			long[] htd = createDeviceBuffer(
+			long[] htd = VkComputeHelper.createDeviceBuffer(
 					device,
 					stack,
 					sizeBytes,
@@ -306,31 +309,31 @@ public final class Reprojection6DofPipeline {
 			this.depthSsboSizeBytes = sizeBytes;
 
 			int imgUsage = VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT;
-			long[] cw = createTransientImage(
+			long[] cw = VkComputeHelper.createImage2D(
 					device, stack, outputWidth, outputHeight, VK10.VK_FORMAT_R8G8B8A8_UNORM, imgUsage, "cleanWorld");
 			this.cleanWorldImage = cw[0];
 			this.cleanWorldAllocation = cw[1];
 			this.cleanWorldView = cw[2];
 
-			long[] ja =
-					createTransientImage(device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedA");
+			long[] ja = VkComputeHelper.createImage2D(
+					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedA");
 			this.jfaSeedAImage = ja[0];
 			this.jfaSeedAAllocation = ja[1];
 			this.jfaSeedAView = ja[2];
 
-			long[] jb =
-					createTransientImage(device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedB");
+			long[] jb = VkComputeHelper.createImage2D(
+					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedB");
 			this.jfaSeedBImage = jb[0];
 			this.jfaSeedBAllocation = jb[1];
 			this.jfaSeedBView = jb[2];
 
-			long[] bar = createTransientImage(
+			long[] bar = VkComputeHelper.createImage2D(
 					device, stack, halfW, halfH, VK10.VK_FORMAT_R32_SFLOAT, imgUsage, "jfaBarrier");
 			this.jfaBarrierImage = bar[0];
 			this.jfaBarrierAllocation = bar[1];
 			this.jfaBarrierView = bar[2];
 
-			long[] tA = createTransientImage(
+			long[] tA = VkComputeHelper.createImage2D(
 					device,
 					stack,
 					outputWidth,
@@ -342,7 +345,7 @@ public final class Reprojection6DofPipeline {
 			this.temporalStateAAllocation = tA[1];
 			this.temporalStateAView = tA[2];
 
-			long[] tB = createTransientImage(
+			long[] tB = VkComputeHelper.createImage2D(
 					device,
 					stack,
 					outputWidth,
@@ -361,6 +364,56 @@ public final class Reprojection6DofPipeline {
 			this.transientImagesNeedInit = true;
 			this.hasTemporalHistory = false;
 			this.temporalWriteB = false;
+		}
+	}
+
+	public void recordDispatchSync(
+			VulkanDevice device,
+			VkCommandBuffer cmdBuf,
+			OffscreenLayerTargets targets,
+			long destVkImage,
+			OverscanController.Layout overscan,
+			CameraPose renderPose,
+			CameraPose presentPose,
+			boolean hasHud,
+			boolean hasHandMask) {
+		if (!isInitialized() || targets == null || !targets.isInitialized() || destVkImage == 0L) {
+			return;
+		}
+		FrameMailbox.Slot slot = this.syncSlotScratch;
+		slot.worldImageView =
+				RenderPearlBridge.getVkImageView(targets.worldCopyTarget().getColorTextureView());
+		slot.hudImageView = RenderPearlBridge.getVkImageView(targets.hudTarget().getColorTextureView());
+		slot.worldDepthImageView = targets.worldDepthVkImageView();
+		slot.handMaskImageView = targets.handMaskVkImageView();
+		slot.worldWidth = targets.worldWidth();
+		slot.worldHeight = targets.worldHeight();
+		slot.width = targets.outputWidth();
+		slot.height = targets.outputHeight();
+		slot.overscanScaleX = overscan != null ? overscan.scaleX() : 1.0f;
+		slot.overscanScaleY = overscan != null ? overscan.scaleY() : 1.0f;
+		slot.cropOffsetX = overscan != null ? overscan.cropOffsetX() : 0;
+		slot.cropOffsetY = overscan != null ? overscan.cropOffsetY() : 0;
+		slot.hasHud = hasHud;
+		slot.hasHandMask = hasHandMask;
+		slot.hasDepth = true;
+		slot.renderPose = renderPose;
+		slot.sequence = renderPose != null ? renderPose.sequence() : 0L;
+		slot.continuityEpoch = renderPose != null ? renderPose.continuityEpoch() : 0L;
+
+		recordDispatchRaw(device, cmdBuf, slot, null, targets.outputVkImageView(), renderPose, presentPose, 0);
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkImageCopy.Buffer region =
+					VkComputeHelper.makeColorCopyRegion(stack, targets.outputWidth(), targets.outputHeight());
+			VK10.vkCmdCopyImage(
+					cmdBuf,
+					targets.outputVkImage(),
+					VK10.VK_IMAGE_LAYOUT_GENERAL,
+					destVkImage,
+					VK10.VK_IMAGE_LAYOUT_GENERAL,
+					region);
+			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
 		}
 	}
 
@@ -526,13 +579,14 @@ public final class Reprojection6DofPipeline {
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (this.transientImagesNeedInit) {
+				int rwAccess = VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT;
 				VkImageMemoryBarrier.Buffer initBarriers = VkImageMemoryBarrier.calloc(6, stack);
-				fillGeneralBarrier(initBarriers.get(0), this.cleanWorldImage);
-				fillGeneralBarrier(initBarriers.get(1), this.jfaSeedAImage);
-				fillGeneralBarrier(initBarriers.get(2), this.jfaSeedBImage);
-				fillGeneralBarrier(initBarriers.get(3), this.jfaBarrierImage);
-				fillGeneralBarrier(initBarriers.get(4), this.temporalStateAImage);
-				fillGeneralBarrier(initBarriers.get(5), this.temporalStateBImage);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(0), this.cleanWorldImage, rwAccess);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(1), this.jfaSeedAImage, rwAccess);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(2), this.jfaSeedBImage, rwAccess);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(3), this.jfaBarrierImage, rwAccess);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(4), this.temporalStateAImage, rwAccess);
+				VkComputeHelper.fillGeneralBarrier(initBarriers.get(5), this.temporalStateBImage, rwAccess);
 				VK10.vkCmdPipelineBarrier(
 						cmdBuf,
 						VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -544,131 +598,168 @@ public final class Reprojection6DofPipeline {
 				this.transientImagesNeedInit = false;
 			}
 
-			VkDescriptorBufferInfo.Buffer uboInfo = bufInfo(stack, this.uboBuffer, UBO_SIZE);
-			VkDescriptorBufferInfo.Buffer tdInfo = bufInfo(stack, this.targetDepthBuffer, this.depthSsboSizeBytes);
-			VkDescriptorBufferInfo.Buffer htdInfo = bufInfo(stack, this.histTargetDepthBuffer, this.depthSsboSizeBytes);
+			VkDescriptorBufferInfo.Buffer uboInfo = VkComputeHelper.bufInfo(stack, this.uboBuffer, UBO_SIZE);
+			VkDescriptorBufferInfo.Buffer tdInfo =
+					VkComputeHelper.bufInfo(stack, this.targetDepthBuffer, this.depthSsboSizeBytes);
+			VkDescriptorBufferInfo.Buffer htdInfo =
+					VkComputeHelper.bufInfo(stack, this.histTargetDepthBuffer, this.depthSsboSizeBytes);
 
-			VkDescriptorImageInfo.Buffer currColorInfo = imgInfo(stack, this.linearSampler, currentSlot.worldImageView);
+			VkDescriptorImageInfo.Buffer currColorInfo =
+					VkComputeHelper.imgInfo(stack, this.linearSampler, currentSlot.worldImageView);
 			VkDescriptorImageInfo.Buffer currDepthInfo =
-					imgInfo(stack, this.nearestSampler, currentSlot.worldDepthImageView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, currentSlot.worldDepthImageView);
 			VkDescriptorImageInfo.Buffer currMaskInfo =
-					imgInfo(stack, this.nearestSampler, currentSlot.handMaskImageView);
-			VkDescriptorImageInfo.Buffer histColorInfo = imgInfo(stack, this.linearSampler, histColorView);
-			VkDescriptorImageInfo.Buffer histDepthInfo = imgInfo(stack, this.nearestSampler, histDepthView);
-			VkDescriptorImageInfo.Buffer histMaskInfo = imgInfo(stack, this.nearestSampler, histMaskView);
-			VkDescriptorImageInfo.Buffer hudInfo = imgInfo(stack, this.nearestSampler, currentSlot.hudImageView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, currentSlot.handMaskImageView);
+			VkDescriptorImageInfo.Buffer histColorInfo =
+					VkComputeHelper.imgInfo(stack, this.linearSampler, histColorView);
+			VkDescriptorImageInfo.Buffer histDepthInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, histDepthView);
+			VkDescriptorImageInfo.Buffer histMaskInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, histMaskView);
+			VkDescriptorImageInfo.Buffer hudInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, currentSlot.hudImageView);
 
-			VkDescriptorImageInfo.Buffer cleanWriteInfo = imgInfo(stack, 0L, this.cleanWorldView);
-			VkDescriptorImageInfo.Buffer cleanReadInfo = imgInfo(stack, this.nearestSampler, this.cleanWorldView);
-			VkDescriptorImageInfo.Buffer seedAWriteInfo = imgInfo(stack, 0L, this.jfaSeedAView);
-			VkDescriptorImageInfo.Buffer seedAReadInfo = imgInfo(stack, this.nearestSampler, this.jfaSeedAView);
-			VkDescriptorImageInfo.Buffer seedBWriteInfo = imgInfo(stack, 0L, this.jfaSeedBView);
-			VkDescriptorImageInfo.Buffer seedBReadInfo = imgInfo(stack, this.nearestSampler, this.jfaSeedBView);
-			VkDescriptorImageInfo.Buffer barrierWriteInfo = imgInfo(stack, 0L, this.jfaBarrierView);
-			VkDescriptorImageInfo.Buffer barrierReadInfo = imgInfo(stack, this.nearestSampler, this.jfaBarrierView);
-			VkDescriptorImageInfo.Buffer finalSeedReadInfo = imgInfo(stack, this.nearestSampler, finalJfaSeedView);
-			VkDescriptorImageInfo.Buffer prevTempReadInfo = imgInfo(stack, this.nearestSampler, prevTemporalView);
-			VkDescriptorImageInfo.Buffer currTempWriteInfo = imgInfo(stack, 0L, currTemporalView);
-			VkDescriptorImageInfo.Buffer outWriteInfo = imgInfo(stack, 0L, outputView);
+			VkDescriptorImageInfo.Buffer cleanWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.cleanWorldView);
+			VkDescriptorImageInfo.Buffer cleanReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.cleanWorldView);
+			VkDescriptorImageInfo.Buffer seedAWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedAView);
+			VkDescriptorImageInfo.Buffer seedAReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedAView);
+			VkDescriptorImageInfo.Buffer seedBWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedBView);
+			VkDescriptorImageInfo.Buffer seedBReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedBView);
+			VkDescriptorImageInfo.Buffer barrierWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaBarrierView);
+			VkDescriptorImageInfo.Buffer barrierReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaBarrierView);
+			VkDescriptorImageInfo.Buffer finalSeedReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, finalJfaSeedView);
+			VkDescriptorImageInfo.Buffer prevTempReadInfo =
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, prevTemporalView);
+			VkDescriptorImageInfo.Buffer currTempWriteInfo = VkComputeHelper.imgInfo(stack, 0L, currTemporalView);
+			VkDescriptorImageInfo.Buffer outWriteInfo = VkComputeHelper.imgInfo(stack, 0L, outputView);
 
 			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(38, stack);
 			int w = 0;
 			// splatCurrSet (4)
-			writeBuf(writes.get(w++), this.splatCurrSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.splatCurrSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.splatCurrSet,
 					1,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					currDepthInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.splatCurrSet,
 					2,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					currMaskInfo);
-			writeBuf(writes.get(w++), this.splatCurrSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.splatCurrSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
 
 			// splatHistSet (4)
-			writeBuf(writes.get(w++), this.splatHistSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.splatHistSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.splatHistSet,
 					1,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					histDepthInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.splatHistSet,
 					2,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					histMaskInfo);
-			writeBuf(writes.get(w++), this.splatHistSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.splatHistSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
 
 			// initSet (13)
-			writeBuf(writes.get(w++), this.initSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(writes.get(w++), this.initSet, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currColorInfo);
-			writeImg(writes.get(w++), this.initSet, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currDepthInfo);
-			writeImg(writes.get(w++), this.initSet, 3, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currMaskInfo);
-			writeImg(writes.get(w++), this.initSet, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histColorInfo);
-			writeImg(writes.get(w++), this.initSet, 5, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histDepthInfo);
-			writeImg(writes.get(w++), this.initSet, 6, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histMaskInfo);
-			writeBuf(writes.get(w++), this.initSet, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
-			writeBuf(writes.get(w++), this.initSet, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
-			writeImg(writes.get(w++), this.initSet, 9, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, cleanWriteInfo);
-			writeImg(writes.get(w++), this.initSet, 10, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedAWriteInfo);
-			writeImg(writes.get(w++), this.initSet, 11, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedBWriteInfo);
-			writeImg(writes.get(w++), this.initSet, 12, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, barrierWriteInfo);
+			VkComputeHelper.writeBuf(writes.get(w++), this.initSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currColorInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currDepthInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 3, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, currMaskInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histColorInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 5, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histDepthInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 6, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, histMaskInfo);
+			VkComputeHelper.writeBuf(writes.get(w++), this.initSet, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
+			VkComputeHelper.writeBuf(writes.get(w++), this.initSet, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 9, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, cleanWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 10, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedAWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 11, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedBWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.initSet, 12, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, barrierWriteInfo);
 
 			// jfaAtoBSet (4)
-			writeBuf(writes.get(w++), this.jfaAtoBSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.jfaAtoBSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
 					writes.get(w++), this.jfaAtoBSet, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, seedAReadInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.jfaAtoBSet,
 					2,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					barrierReadInfo);
-			writeImg(writes.get(w++), this.jfaAtoBSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedBWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.jfaAtoBSet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedBWriteInfo);
 
 			// jfaBtoASet (4)
-			writeBuf(writes.get(w++), this.jfaBtoASet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.jfaBtoASet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
 					writes.get(w++), this.jfaBtoASet, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, seedBReadInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.jfaBtoASet,
 					2,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					barrierReadInfo);
-			writeImg(writes.get(w++), this.jfaBtoASet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedAWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.jfaBtoASet, 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, seedAWriteInfo);
 
-			// compositeSet (7): cleanWorld + jfaSeedFinal + prevTemporal + hud -> currTemporal & outputImage
-			writeBuf(writes.get(w++), this.compositeSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
-			writeImg(
+			// compositeSet (9): cleanWorld + jfaSeedFinal + prevTemporal + hud -> currTemporal & outputImage + depths
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.compositeSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.compositeSet,
 					1,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					cleanReadInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.compositeSet,
 					2,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					finalSeedReadInfo);
-			writeImg(
+			VkComputeHelper.writeImg(
 					writes.get(w++),
 					this.compositeSet,
 					3,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					prevTempReadInfo);
-			writeImg(writes.get(w++), this.compositeSet, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, hudInfo);
-			writeImg(writes.get(w++), this.compositeSet, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, currTempWriteInfo);
-			writeImg(writes.get(w++), this.compositeSet, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outWriteInfo);
-			writeBuf(writes.get(w++), this.compositeSet, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
-			writeBuf(writes.get(w++), this.compositeSet, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.compositeSet, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, hudInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.compositeSet, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, currTempWriteInfo);
+			VkComputeHelper.writeImg(
+					writes.get(w++), this.compositeSet, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outWriteInfo);
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.compositeSet, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
+			VkComputeHelper.writeBuf(
+					writes.get(w++), this.compositeSet, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
 
 			VK10.vkUpdateDescriptorSets(device.vkDevice(), writes, null);
 
@@ -677,7 +768,7 @@ public final class Reprojection6DofPipeline {
 			if (hasHistory) {
 				VK10.vkCmdFillBuffer(cmdBuf, this.histTargetDepthBuffer, 0L, this.depthSsboSizeBytes, 0);
 			}
-			recordBarrier(
+			VkComputeHelper.recordBarrier(
 					cmdBuf,
 					stack,
 					VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -724,9 +815,9 @@ public final class Reprojection6DofPipeline {
 						1);
 			}
 
-			recordComputeToComputeBarrier(cmdBuf, stack);
+			VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
 
-			// Pass 2: Reverse warp (with RGSS) + history backfill + half-res JFA seed/barrier init
+			// Pass 2: Reverse warp + history backfill + half-res JFA seed/barrier init
 			VK10.vkCmdBindPipeline(cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.initPipeline);
 			VK10.vkCmdBindDescriptorSets(
 					cmdBuf,
@@ -737,7 +828,7 @@ public final class Reprojection6DofPipeline {
 					null);
 			VK10.vkCmdDispatch(cmdBuf, outGroupsX, outGroupsY, 1);
 
-			recordComputeToComputeBarrier(cmdBuf, stack);
+			VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
 
 			// Pass 3: Half-res depth-barrier-aware JFA ping-pong
 			int halfGroupsX = (this.allocatedHalfWidth + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
@@ -751,7 +842,7 @@ public final class Reprojection6DofPipeline {
 				pushInt.putInt(0, step).position(0).limit(PUSH_INT_SIZE);
 				VK10.vkCmdPushConstants(cmdBuf, this.jfaPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushInt);
 				VK10.vkCmdDispatch(cmdBuf, halfGroupsX, halfGroupsY, 1);
-				recordComputeToComputeBarrier(cmdBuf, stack);
+				VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
 				readA = !readA;
 			}
 
@@ -766,7 +857,7 @@ public final class Reprojection6DofPipeline {
 					null);
 			VK10.vkCmdDispatch(cmdBuf, outGroupsX, outGroupsY, 1);
 
-			recordBarrier(
+			VkComputeHelper.recordBarrier(
 					cmdBuf,
 					stack,
 					VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -788,10 +879,12 @@ public final class Reprojection6DofPipeline {
 			if (this.descriptorPool != 0L) {
 				VK10.vkDestroyDescriptorPool(device.vkDevice(), this.descriptorPool, null);
 			}
-			destroyPipelineTriple(device, this.splatPipeline, this.splatPipelineLayout, this.splatSetLayout);
-			destroyPipelineTriple(device, this.initPipeline, this.initPipelineLayout, this.initSetLayout);
-			destroyPipelineTriple(device, this.jfaPipeline, this.jfaPipelineLayout, this.jfaSetLayout);
-			destroyPipelineTriple(
+			VkComputeHelper.destroyPipelineTriple(
+					device, this.splatPipeline, this.splatPipelineLayout, this.splatSetLayout);
+			VkComputeHelper.destroyPipelineTriple(
+					device, this.initPipeline, this.initPipelineLayout, this.initSetLayout);
+			VkComputeHelper.destroyPipelineTriple(device, this.jfaPipeline, this.jfaPipelineLayout, this.jfaSetLayout);
+			VkComputeHelper.destroyPipelineTriple(
 					device, this.compositePipeline, this.compositePipelineLayout, this.compositeSetLayout);
 			if (this.linearSampler != 0L) {
 				VK10.vkDestroySampler(device.vkDevice(), this.linearSampler, null);
@@ -799,10 +892,10 @@ public final class Reprojection6DofPipeline {
 			if (this.nearestSampler != 0L) {
 				VK10.vkDestroySampler(device.vkDevice(), this.nearestSampler, null);
 			}
-			destroyShader(device, this.splatShaderModule);
-			destroyShader(device, this.initShaderModule);
-			destroyShader(device, this.jfaShaderModule);
-			destroyShader(device, this.compositeShaderModule);
+			VkComputeHelper.destroyShader(device, this.splatShaderModule);
+			VkComputeHelper.destroyShader(device, this.initShaderModule);
+			VkComputeHelper.destroyShader(device, this.jfaShaderModule);
+			VkComputeHelper.destroyShader(device, this.compositeShaderModule);
 		}
 		this.uboBuffer = 0L;
 		this.uboAllocation = 0L;
@@ -842,12 +935,14 @@ public final class Reprojection6DofPipeline {
 			if (this.histTargetDepthBuffer != 0L) {
 				Vma.vmaDestroyBuffer(device.vma(), this.histTargetDepthBuffer, this.histTargetDepthAllocation);
 			}
-			destroyImage(device, this.cleanWorldImage, this.cleanWorldAllocation, this.cleanWorldView);
-			destroyImage(device, this.jfaSeedAImage, this.jfaSeedAAllocation, this.jfaSeedAView);
-			destroyImage(device, this.jfaSeedBImage, this.jfaSeedBAllocation, this.jfaSeedBView);
-			destroyImage(device, this.jfaBarrierImage, this.jfaBarrierAllocation, this.jfaBarrierView);
-			destroyImage(device, this.temporalStateAImage, this.temporalStateAAllocation, this.temporalStateAView);
-			destroyImage(device, this.temporalStateBImage, this.temporalStateBAllocation, this.temporalStateBView);
+			VkComputeHelper.destroyImage(device, this.cleanWorldImage, this.cleanWorldAllocation, this.cleanWorldView);
+			VkComputeHelper.destroyImage(device, this.jfaSeedAImage, this.jfaSeedAAllocation, this.jfaSeedAView);
+			VkComputeHelper.destroyImage(device, this.jfaSeedBImage, this.jfaSeedBAllocation, this.jfaSeedBView);
+			VkComputeHelper.destroyImage(device, this.jfaBarrierImage, this.jfaBarrierAllocation, this.jfaBarrierView);
+			VkComputeHelper.destroyImage(
+					device, this.temporalStateAImage, this.temporalStateAAllocation, this.temporalStateAView);
+			VkComputeHelper.destroyImage(
+					device, this.temporalStateBImage, this.temporalStateBAllocation, this.temporalStateBView);
 		}
 		this.targetDepthBuffer = 0L;
 		this.targetDepthAllocation = 0L;
@@ -896,239 +991,13 @@ public final class Reprojection6DofPipeline {
 						| Vma.VMA_ALLOCATION_CREATE_MAPPED_BIT);
 		LongBuffer pBuf = stack.mallocLong(1);
 		PointerBuffer pAlloc = stack.mallocPointer(1);
-		checkVk(Vma.vmaCreateBuffer(device.vma(), bufInfo, allocInfo, pBuf, pAlloc, null), "vmaCreateBuffer(ubo)");
+		VkComputeHelper.checkVk(
+				Vma.vmaCreateBuffer(device.vma(), bufInfo, allocInfo, pBuf, pAlloc, null), "vmaCreateBuffer(ubo)");
 		this.uboBuffer = pBuf.get(0);
 		this.uboAllocation = pAlloc.get(0);
 		PointerBuffer pMapped = stack.mallocPointer(1);
-		checkVk(Vma.vmaMapMemory(device.vma(), this.uboAllocation, pMapped), "vmaMapMemory(ubo)");
+		VkComputeHelper.checkVk(Vma.vmaMapMemory(device.vma(), this.uboAllocation, pMapped), "vmaMapMemory(ubo)");
 		this.uboMappedAddress = pMapped.get(0);
-	}
-
-	private static long[] createDeviceBuffer(
-			VulkanDevice device, MemoryStack stack, long sizeBytes, int usage, String label) {
-		VkBufferCreateInfo bufInfo = VkBufferCreateInfo.calloc(stack)
-				.sType$Default()
-				.size(sizeBytes)
-				.usage(usage)
-				.sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
-		VmaAllocationCreateInfo allocInfo =
-				VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-		LongBuffer pBuf = stack.mallocLong(1);
-		PointerBuffer pAlloc = stack.mallocPointer(1);
-		checkVk(
-				Vma.vmaCreateBuffer(device.vma(), bufInfo, allocInfo, pBuf, pAlloc, null),
-				"vmaCreateBuffer(" + label + ")");
-		return new long[] {pBuf.get(0), pAlloc.get(0)};
-	}
-
-	private static long[] createTransientImage(
-			VulkanDevice device, MemoryStack stack, int width, int height, int vkFormat, int usage, String label) {
-		VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
-				.sType$Default()
-				.imageType(VK10.VK_IMAGE_TYPE_2D)
-				.format(vkFormat)
-				.mipLevels(1)
-				.arrayLayers(1)
-				.samples(VK10.VK_SAMPLE_COUNT_1_BIT)
-				.tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-				.usage(usage)
-				.sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE)
-				.initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
-		imageInfo.extent().width(width).height(height).depth(1);
-
-		VmaAllocationCreateInfo allocInfo =
-				VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-		LongBuffer pImg = stack.mallocLong(1);
-		PointerBuffer pAlloc = stack.mallocPointer(1);
-		checkVk(
-				Vma.vmaCreateImage(device.vma(), imageInfo, allocInfo, pImg, pAlloc, null),
-				"vmaCreateImage(" + label + ")");
-		long img = pImg.get(0);
-		long alloc = pAlloc.get(0);
-
-		VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
-				.sType$Default()
-				.image(img)
-				.viewType(VK10.VK_IMAGE_VIEW_TYPE_2D)
-				.format(vkFormat);
-		viewInfo.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		LongBuffer pView = stack.mallocLong(1);
-		checkVk(VK10.vkCreateImageView(device.vkDevice(), viewInfo, null, pView), "vkCreateImageView(" + label + ")");
-		return new long[] {img, alloc, pView.get(0)};
-	}
-
-	private static void fillGeneralBarrier(VkImageMemoryBarrier barrier, long image) {
-		barrier.sType$Default()
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(image)
-				.srcAccessMask(0)
-				.dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
-		barrier.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-	}
-
-	private static void recordComputeToComputeBarrier(VkCommandBuffer cmdBuf, MemoryStack stack) {
-		recordBarrier(
-				cmdBuf,
-				stack,
-				VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK10.VK_ACCESS_SHADER_WRITE_BIT,
-				VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
-	}
-
-	private static void recordBarrier(
-			VkCommandBuffer cmdBuf, MemoryStack stack, int srcStage, int dstStage, int srcAccess, int dstAccess) {
-		VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack)
-				.sType$Default()
-				.srcAccessMask(srcAccess)
-				.dstAccessMask(dstAccess);
-		VK10.vkCmdPipelineBarrier(cmdBuf, srcStage, dstStage, 0, barrier, null, null);
-	}
-
-	private static void bind(VkDescriptorSetLayoutBinding.Buffer buf, int idx, int type) {
-		buf.get(idx).binding(idx).descriptorType(type).descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
-	}
-
-	private static VkDescriptorBufferInfo.Buffer bufInfo(MemoryStack stack, long buffer, long range) {
-		return VkDescriptorBufferInfo.calloc(1, stack).buffer(buffer).offset(0L).range(range);
-	}
-
-	private static VkDescriptorImageInfo.Buffer imgInfo(MemoryStack stack, long sampler, long view) {
-		return VkDescriptorImageInfo.calloc(1, stack)
-				.sampler(sampler)
-				.imageView(view)
-				.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-	}
-
-	private static void writeBuf(
-			VkWriteDescriptorSet write, long set, int binding, int type, VkDescriptorBufferInfo.Buffer info) {
-		write.sType$Default()
-				.dstSet(set)
-				.dstBinding(binding)
-				.descriptorType(type)
-				.descriptorCount(1)
-				.pBufferInfo(info);
-	}
-
-	private static void writeImg(
-			VkWriteDescriptorSet write, long set, int binding, int type, VkDescriptorImageInfo.Buffer info) {
-		write.sType$Default()
-				.dstSet(set)
-				.dstBinding(binding)
-				.descriptorType(type)
-				.descriptorCount(1)
-				.pImageInfo(info);
-	}
-
-	private static void destroyPipelineTriple(VulkanDevice device, long pipeline, long layout, long setLayout) {
-		if (pipeline != 0L) {
-			VK10.vkDestroyPipeline(device.vkDevice(), pipeline, null);
-		}
-		if (layout != 0L) {
-			VK10.vkDestroyPipelineLayout(device.vkDevice(), layout, null);
-		}
-		if (setLayout != 0L) {
-			VK10.vkDestroyDescriptorSetLayout(device.vkDevice(), setLayout, null);
-		}
-	}
-
-	private static void destroyShader(VulkanDevice device, long module) {
-		if (module != 0L) {
-			VK10.vkDestroyShaderModule(device.vkDevice(), module, null);
-		}
-	}
-
-	private static void destroyImage(VulkanDevice device, long image, long alloc, long view) {
-		if (view != 0L) {
-			VK10.vkDestroyImageView(device.vkDevice(), view, null);
-		}
-		if (image != 0L) {
-			Vma.vmaDestroyImage(device.vma(), image, alloc);
-		}
-	}
-
-	private static long createShaderModule(VulkanDevice device, MemoryStack stack, byte[] spirv) {
-		ByteBuffer codeBuf = MemoryUtil.memAlloc(spirv.length);
-		try {
-			codeBuf.put(spirv).flip();
-			VkShaderModuleCreateInfo moduleInfo =
-					VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(codeBuf);
-			LongBuffer pModule = stack.mallocLong(1);
-			checkVk(VK10.vkCreateShaderModule(device.vkDevice(), moduleInfo, null, pModule), "vkCreateShaderModule");
-			return pModule.get(0);
-		} finally {
-			MemoryUtil.memFree(codeBuf);
-		}
-	}
-
-	private static long createSampler(VulkanDevice device, MemoryStack stack, int filter) {
-		VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
-				.sType$Default()
-				.magFilter(filter)
-				.minFilter(filter)
-				.mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
-				.addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-				.addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-				.addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-				.maxLod(1.0f);
-		LongBuffer pSampler = stack.mallocLong(1);
-		checkVk(VK10.vkCreateSampler(device.vkDevice(), samplerInfo, null, pSampler), "vkCreateSampler");
-		return pSampler.get(0);
-	}
-
-	private static long createSetLayout(
-			VulkanDevice device, MemoryStack stack, VkDescriptorSetLayoutBinding.Buffer bindings) {
-		VkDescriptorSetLayoutCreateInfo setLayoutInfo =
-				VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(bindings);
-		LongBuffer pSetLayout = stack.mallocLong(1);
-		checkVk(
-				VK10.vkCreateDescriptorSetLayout(device.vkDevice(), setLayoutInfo, null, pSetLayout),
-				"vkCreateDescriptorSetLayout");
-		return pSetLayout.get(0);
-	}
-
-	private static long createPipelineLayout(VulkanDevice device, MemoryStack stack, long setLayout, int pushSize) {
-		VkPipelineLayoutCreateInfo layoutInfo =
-				VkPipelineLayoutCreateInfo.calloc(stack).sType$Default().pSetLayouts(stack.longs(setLayout));
-		if (pushSize > 0) {
-			VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack)
-					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
-					.offset(0)
-					.size(pushSize);
-			layoutInfo.pPushConstantRanges(pushRange);
-		}
-		LongBuffer pLayout = stack.mallocLong(1);
-		checkVk(VK10.vkCreatePipelineLayout(device.vkDevice(), layoutInfo, null, pLayout), "vkCreatePipelineLayout");
-		return pLayout.get(0);
-	}
-
-	private static long createComputePipeline(
-			VulkanDevice device, MemoryStack stack, long pipelineLayout, long shaderModule) {
-		VkComputePipelineCreateInfo.Buffer pipeInfo =
-				VkComputePipelineCreateInfo.calloc(1, stack).sType$Default().layout(pipelineLayout);
-		pipeInfo.stage()
-				.sType$Default()
-				.stage(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
-				.module(shaderModule)
-				.pName(stack.UTF8("main"));
-		LongBuffer pPipeline = stack.mallocLong(1);
-		checkVk(
-				VK10.vkCreateComputePipelines(device.vkDevice(), VK10.VK_NULL_HANDLE, pipeInfo, null, pPipeline),
-				"vkCreateComputePipelines");
-		return pPipeline.get(0);
 	}
 
 	/**
@@ -1223,11 +1092,5 @@ public final class Reprojection6DofPipeline {
 			return 64;
 		}
 		return 128;
-	}
-
-	private static void checkVk(int result, String call) {
-		if (result != VK10.VK_SUCCESS) {
-			throw new IllegalStateException(call + " failed: VkResult=" + result);
-		}
 	}
 }
