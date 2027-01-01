@@ -1,12 +1,14 @@
 package xianhongtao.silicene.mixin;
 
 import net.minecraft.client.Camera;
+import net.minecraft.client.DeltaTracker;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import xianhongtao.silicene.Silicene;
 import xianhongtao.silicene.warp.OverscanController;
@@ -57,5 +59,10 @@ public abstract class CameraMixin {
 			return controller.applyPreRotationPitch(xRot);
 		}
 		return xRot;
+	}
+
+	@Inject(method = "update", at = @At("TAIL"))
+	private void silicene$onCameraUpdated(DeltaTracker deltaTracker, CallbackInfo ci) {
+		Silicene.getController().onCameraUpdated((Camera) (Object) this);
 	}
 }

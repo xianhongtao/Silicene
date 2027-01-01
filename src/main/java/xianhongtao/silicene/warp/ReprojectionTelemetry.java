@@ -35,6 +35,9 @@ public final class ReprojectionTelemetry {
 	private long presentNanos;
 	private double warpSumDeg;
 	private double warpMaxDeg;
+	private double transSumBlocks;
+	private double transMaxBlocks;
+	private int sixDofFrames;
 	private long frameAgeSumNanos;
 	private int frameAgeCount;
 
@@ -83,8 +86,12 @@ public final class ReprojectionTelemetry {
 			CameraPose presentPose,
 			FrameMailbox.Slot slot,
 			long presentEndNanos,
-			boolean guiOpen) {
+			boolean guiOpen,
+			boolean used6Dof) {
 		this.asyncFrames++;
+		if (used6Dof) {
+			this.sixDofFrames++;
+		}
 		if (this.lastPresentEndNanos > 0L) {
 			long dt = presentEndNanos - this.lastPresentEndNanos;
 			if (dt > 0L && this.frameIntervalCount < FRAME_TIME_RING_SIZE) {
@@ -100,6 +107,14 @@ public final class ReprojectionTelemetry {
 			this.warpSumDeg += warpDeg;
 			if (warpDeg > this.warpMaxDeg) {
 				this.warpMaxDeg = warpDeg;
+			}
+			double dx = renderPose.posX() - presentPose.posX();
+			double dy = renderPose.posY() - presentPose.posY();
+			double dz = renderPose.posZ() - presentPose.posZ();
+			double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			this.transSumBlocks += dist;
+			if (dist > this.transMaxBlocks) {
+				this.transMaxBlocks = dist;
 			}
 		}
 		if (!guiOpen && renderPose != null && renderPose.timestampNanos() > 0L) {
@@ -138,6 +153,9 @@ public final class ReprojectionTelemetry {
 		this.presentNanos = 0L;
 		this.warpSumDeg = 0.0;
 		this.warpMaxDeg = 0.0;
+		this.transSumBlocks = 0.0;
+		this.transMaxBlocks = 0.0;
+		this.sixDofFrames = 0;
 		this.frameAgeSumNanos = 0L;
 		this.frameAgeCount = 0;
 		this.predMaxDeg = 0.0;
@@ -168,6 +186,9 @@ public final class ReprojectionTelemetry {
 		double avgPresentMs = (this.presentNanos / denom) * 1.0e-6;
 		double avgWarpDeg = this.warpSumDeg / denom;
 		double maxWarpDeg = this.warpMaxDeg;
+		double avgTransBlocks = this.transSumBlocks / denom;
+		double maxTransBlocks = this.transMaxBlocks;
+		double sixDofPct = (this.sixDofFrames * 100.0) / denom;
 		double avgAgeMs = this.frameAgeCount > 0 ? ((double) this.frameAgeSumNanos / this.frameAgeCount) * 1.0e-6 : 0.0;
 		double maxPredDeg = this.predMaxDeg;
 
@@ -189,7 +210,7 @@ public final class ReprojectionTelemetry {
 							? "compute"
 							: "graphics");
 			String msg =
-					"Silicene stats (5s): asyncFps={}, p99={}ms, max={}ms, worldFps={}, age={}ms, splits={}/f, noSlot={}, waitVk={}ms, waitD3d={}ms, acquireWait={}ms, submit={}ms, present={}ms, warpAvg={}deg, warpMax={}deg, predMax={}deg, res={}x{}->{}x{}, targetFps={}, vblank={}, presentQ={}, prio={}";
+					"Silicene stats (5s): asyncFps={}, p99={}ms, max={}ms, worldFps={}, age={}ms, splits={}/f, noSlot={}, waitVk={}ms, waitD3d={}ms, acquireWait={}ms, submit={}ms, present={}ms, warpAvg={}deg, warpMax={}deg, transAvg={}b, transMax={}b, 6dof={}%, predMax={}deg, res={}x{}->{}x{}, targetFps={}, vblank={}, presentQ={}, prio={}";
 			Object[] args = new Object[] {
 				String.format("%.1f", asyncFps),
 				String.format("%.2f", p99FrameMs),
@@ -205,6 +226,9 @@ public final class ReprojectionTelemetry {
 				String.format("%.2f", avgPresentMs),
 				String.format("%.2f", avgWarpDeg),
 				String.format("%.2f", maxWarpDeg),
+				String.format("%.3f", avgTransBlocks),
+				String.format("%.3f", maxTransBlocks),
+				String.format("%.0f", sixDofPct),
 				String.format("%.2f", maxPredDeg),
 				this.lastWorldW,
 				this.lastWorldH,
@@ -233,6 +257,9 @@ public final class ReprojectionTelemetry {
 		this.presentNanos = 0L;
 		this.warpSumDeg = 0.0;
 		this.warpMaxDeg = 0.0;
+		this.transSumBlocks = 0.0;
+		this.transMaxBlocks = 0.0;
+		this.sixDofFrames = 0;
 		this.frameAgeSumNanos = 0L;
 		this.frameAgeCount = 0;
 		this.predMaxDeg = 0.0;

@@ -36,12 +36,21 @@ public abstract class MouseHandlerMixin {
 
 	@Unique private final long[] silicene$rawCounts = new long[2];
 
+	@Unique private final float[] silicene$pendingAngles = new float[2];
+
 	@Unique private boolean silicene$dispatchingRawEvent;
 
 	@Inject(method = "onMove", at = @At("HEAD"), cancellable = true)
 	private void silicene$suppressSdlMoveWhileRawForwarding(
 			long window, double x, double y, double dx, double dy, CallbackInfo ci) {
-		if (this.mouseGrabbed && Silicene.getController().rawMouse().isForwardingActive()) {
+		RawMouseBridge rawMouse = Silicene.getController().rawMouse();
+		if (this.mouseGrabbed && rawMouse.isForwardingActive()) {
+			if (!this.minecraft.getWindow().isFocused() || this.minecraft.gui.screen() != null) {
+				return;
+			}
+			if ((dx != 0.0 || dy != 0.0) && rawMouse.checkAndReclaimIfStolenBySdl()) {
+				return;
+			}
 			ci.cancel();
 		}
 	}
@@ -115,8 +124,16 @@ public abstract class MouseHandlerMixin {
 		if (player != null) {
 			float yaw = player.getYRot();
 			float pitch = player.getXRot();
-			Silicene.getPoseSampler().updateLatestAngles(yaw, pitch);
-			Silicene.getController().rawMouse().onMainThreadPoseSample(yaw, pitch);
+			RawMouseBridge rawMouse = Silicene.getController().rawMouse();
+			if (this.mouseGrabbed && rawMouse.isForwardingActive()) {
+				rawMouse.getPendingAngleDeltas(this.silicene$pendingAngles);
+				Silicene.getPoseSampler()
+						.reanchorPreservingPendingRaw(
+								yaw, pitch, this.silicene$pendingAngles[0], this.silicene$pendingAngles[1]);
+			} else {
+				Silicene.getPoseSampler().updateLatestAngles(yaw, pitch);
+			}
+			rawMouse.onMainThreadPoseSample(yaw, pitch);
 		}
 	}
 }

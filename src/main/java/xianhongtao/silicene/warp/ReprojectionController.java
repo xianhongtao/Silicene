@@ -15,6 +15,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.state.WindowRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -41,7 +43,8 @@ import java.util.Optional;
  */
 public final class ReprojectionController {
 	private static final Vector4f TRANSPARENT_CLEAR = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
-	private static final int HAND_MASK_DILATE_RADIUS = 3;
+	private static final int IRIS_HAND_MASK_RADIUS = 4;
+	private static final int VANILLA_HAND_MASK_RADIUS = 2;
 
 	private final ReprojectionLifecycleManager lifecycle;
 	private final PoseSampler poseSampler;
@@ -58,8 +61,13 @@ public final class ReprojectionController {
 	private boolean worldCapturedThisFrame;
 	private boolean hudDrawnThisFrame;
 	private boolean handMaskReadyThisFrame;
+	private boolean depthReadyThisFrame;
+	private boolean vanillaPreHandDepthCaptured;
 	private boolean syncOverscanBlitReady;
 	private boolean loggedInitFailure;
+
+	private final Matrix4f capturedLevelProjMatrix = new Matrix4f();
+	private boolean hasCapturedLevelProj;
 
 	private int activeAsyncWriteSlot = -1;
 	private int pendingPublishSlot = -1;
@@ -68,6 +76,7 @@ public final class ReprojectionController {
 	private OverscanController.Layout capturedWorldLayout = OverscanController.Layout.identity(0, 0);
 	private boolean pendingPublishHasHud;
 	private boolean pendingPublishHasHandMask;
+	private boolean pendingPublishHasDepth;
 	private boolean pendingTakeover;
 
 	private volatile boolean swapchainTakenOver;
@@ -195,12 +204,151 @@ public final class ReprojectionController {
 		}
 	}
 
+	public void onCameraUpdated(Camera camera) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.gameRenderer != null && mc.gameRenderer.mainCamera() == camera && camera.isInitialized()) {
+			Vec3 pos = camera.position();
+			this.poseSampler.updateLatestPosition(pos.x, pos.y, pos.z);
+		}
+	}
+
+	public void onCameraEntityChanged() {
+		this.poseSampler.incrementContinuityEpoch();
+		this.cameraPreRotation.reset();
+	}
+
+	public void onServerTeleportOrRespawn() {
+		this.poseSampler.incrementContinuityEpoch();
+		this.cameraPreRotation.reset();
+		this.rawMouse.clearPendingCounts();
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.player != null) {
+			this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+			Vec3 eyePos = mc.player.getEyePosition();
+			this.poseSampler.updateLatestPosition(eyePos.x, eyePos.y, eyePos.z);
+		}
+	}
+
+	public void onLevelProjectionMatrix(Matrix4f projectionMatrix) {
+		if (projectionMatrix != null) {
+			this.capturedLevelProjMatrix.set(projectionMatrix);
+			this.hasCapturedLevelProj = true;
+		}
+	}
+
+	public void onBeforeRender3dHud(GameRenderer renderer) {
+		this.vanillaPreHandDepthCaptured = false;
+		this.depthReadyThisFrame = false;
+		this.handMaskReadyThisFrame = false;
+
+		Minecraft mc = Minecraft.getInstance();
+		SiliceneConfig config = Silicene.getConfig();
+		if (mc.level == null
+				|| !this.lifecycle.isActive()
+				|| !config.isEnabled()
+				|| this.irisCompat.isShaderPackInUse()) {
+			return;
+		}
+
+		RenderTarget mainTarget = renderer.mainRenderTarget();
+		if (mainTarget == null
+				|| !mainTarget.hasDepth()
+				|| mainTarget.getDepthTextureView() == null
+				|| mainTarget.width <= 0
+				|| mainTarget.height <= 0) {
+			return;
+		}
+
+		Optional<VulkanDevice> optDevice = RenderPearlBridge.getVulkanDevice();
+		if (optDevice.isEmpty()) {
+			return;
+		}
+		VulkanDevice device = optDevice.get();
+		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+		Optional<VulkanCommandEncoder> optVkEncoder = RenderPearlBridge.getVulkanCommandEncoder(encoder);
+		if (optVkEncoder.isEmpty()) {
+			return;
+		}
+		VulkanCommandEncoder vkEncoder = optVkEncoder.get();
+
+		OverscanController.Layout frameLayout = resolveFrameLayout(mainTarget);
+		boolean wantAsync =
+				config.isReprojectionInterpolation() && RenderPearlBridge.isSupportedAsyncSurface(mc.windowSurface());
+		if (!ensureGpuResources(device, vkEncoder, frameLayout, wantAsync) || !this.handMaskPipeline.isInitialized()) {
+			return;
+		}
+
+		long mainDepthView = RenderPearlBridge.getVkImageView(mainTarget.getDepthTextureView());
+		if (mainDepthView == 0L) {
+			return;
+		}
+
+		VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
+		this.handMaskPipeline.recordDispatch(
+				device,
+				cmdBuf,
+				mainDepthView,
+				mainDepthView,
+				this.targets.worldDepthVkImageView(),
+				this.targets.handMaskVkImageView(),
+				mainTarget.width,
+				mainTarget.height,
+				0,
+				HandMaskDilatePipeline.MODE_VANILLA_DEPTH_ONLY);
+		VK10.vkEndCommandBuffer(cmdBuf);
+		vkEncoder.execute(cmdBuf);
+		this.vanillaPreHandDepthCaptured = true;
+	}
+
+	public void onAfterRenderItemInHand(GameRenderer renderer) {
+		if (!this.vanillaPreHandDepthCaptured
+				|| this.irisCompat.isShaderPackInUse()
+				|| !this.handMaskPipeline.isInitialized()
+				|| !this.targets.isInitialized()) {
+			return;
+		}
+
+		RenderTarget mainTarget = renderer.mainRenderTarget();
+		if (mainTarget == null || !mainTarget.hasDepth() || mainTarget.getDepthTextureView() == null) {
+			return;
+		}
+		long postHandDepthView = RenderPearlBridge.getVkImageView(mainTarget.getDepthTextureView());
+		if (postHandDepthView == 0L) {
+			return;
+		}
+
+		Optional<VulkanDevice> optDevice = RenderPearlBridge.getVulkanDevice();
+		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+		Optional<VulkanCommandEncoder> optVkEncoder = RenderPearlBridge.getVulkanCommandEncoder(encoder);
+		if (optDevice.isEmpty() || optVkEncoder.isEmpty()) {
+			return;
+		}
+
+		VulkanDevice device = optDevice.get();
+		VulkanCommandEncoder vkEncoder = optVkEncoder.get();
+		VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
+		this.handMaskPipeline.recordDispatch(
+				device,
+				cmdBuf,
+				this.targets.worldDepthVkImageView(),
+				postHandDepthView,
+				this.targets.worldDepthVkImageView(),
+				this.targets.handMaskVkImageView(),
+				mainTarget.width,
+				mainTarget.height,
+				VANILLA_HAND_MASK_RADIUS,
+				HandMaskDilatePipeline.MODE_VANILLA_MASK);
+		VK10.vkEndCommandBuffer(cmdBuf);
+		vkEncoder.execute(cmdBuf);
+		this.depthReadyThisFrame = true;
+		this.handMaskReadyThisFrame = true;
+	}
+
 	public void onAfterWorldRender(GameRenderer renderer) {
 		restoreWindowRenderState(renderer);
 
 		this.worldCapturedThisFrame = false;
 		this.hudDrawnThisFrame = false;
-		this.handMaskReadyThisFrame = false;
 		this.syncOverscanBlitReady = false;
 		abortActiveAsyncWriteSlot();
 
@@ -235,12 +383,7 @@ public final class ReprojectionController {
 			return;
 		}
 
-		OverscanController.Layout configured = this.activeOverscanLayout;
-		OverscanController.Layout frameLayout = (configured.active()
-						&& configured.worldWidth() == mainTarget.width
-						&& configured.worldHeight() == mainTarget.height)
-				? configured
-				: OverscanController.Layout.identity(mainTarget.width, mainTarget.height);
+		OverscanController.Layout frameLayout = resolveFrameLayout(mainTarget);
 		this.capturedWorldLayout = frameLayout;
 
 		VulkanDevice device = optDevice.get();
@@ -277,7 +420,11 @@ public final class ReprojectionController {
 					mainTarget.height);
 		}
 		encoder.clearColorTexture(this.targets.hudTarget().getColorTexture(), TRANSPARENT_CLEAR);
-		captureIrisHandMaskIfActive(device, vkEncoder, mainTarget.width, mainTarget.height);
+		if (this.irisCompat.isShaderPackInUse()) {
+			captureIrisDepthAndMask(device, vkEncoder, mainTarget.width, mainTarget.height);
+		} else if (!this.depthReadyThisFrame && config.isSixDofEnabled()) {
+			captureVanillaDepthNoHandFallback(device, vkEncoder, mainTarget);
+		}
 
 		this.worldCapturedThisFrame = true;
 		this.asyncThread.recordWorldFrameSubmitted();
@@ -335,6 +482,9 @@ public final class ReprojectionController {
 		this.worldCapturedThisFrame = false;
 		this.hudDrawnThisFrame = false;
 		this.handMaskReadyThisFrame = false;
+		this.depthReadyThisFrame = false;
+		this.vanillaPreHandDepthCaptured = false;
+		this.hasCapturedLevelProj = false;
 		this.lifecycle.onFrameCompleted(config.isEnabled(), mc.level != null);
 	}
 
@@ -370,7 +520,8 @@ public final class ReprojectionController {
 				layout.scaleY(),
 				this.pendingPublishHasHud,
 				false,
-				this.pendingPublishHasHandMask);
+				this.pendingPublishHasHandMask,
+				this.pendingPublishHasDepth);
 		this.pendingPublishPose = null;
 	}
 
@@ -430,6 +581,9 @@ public final class ReprojectionController {
 		this.worldCapturedThisFrame = false;
 		this.hudDrawnThisFrame = false;
 		this.handMaskReadyThisFrame = false;
+		this.depthReadyThisFrame = false;
+		this.vanillaPreHandDepthCaptured = false;
+		this.hasCapturedLevelProj = false;
 		this.syncOverscanBlitReady = false;
 		this.activeOverscanLayout = OverscanController.Layout.identity(0, 0);
 		this.capturedWorldLayout = OverscanController.Layout.identity(0, 0);
@@ -489,9 +643,7 @@ public final class ReprojectionController {
 					layout.outputWidth(),
 					layout.outputHeight());
 			this.syncPipeline.init(device);
-			if (this.irisCompat.isShaderPackInUse()) {
-				this.handMaskPipeline.init(device);
-			}
+			this.handMaskPipeline.init(device);
 			if (wantAsync) {
 				this.mailboxPool.ensureSize(
 						device,
@@ -514,6 +666,15 @@ public final class ReprojectionController {
 		}
 	}
 
+	private OverscanController.Layout resolveFrameLayout(RenderTarget mainTarget) {
+		OverscanController.Layout configured = this.activeOverscanLayout;
+		return (configured.active()
+						&& configured.worldWidth() == mainTarget.width
+						&& configured.worldHeight() == mainTarget.height)
+				? configured
+				: OverscanController.Layout.identity(mainTarget.width, mainTarget.height);
+	}
+
 	private CameraPose captureRenderPose(GameRenderer renderer, OverscanController.Layout layout, long now) {
 		Camera camera = renderer.mainCamera();
 		CameraRenderState cameraState = renderer.gameRenderState().levelRenderState.cameraRenderState;
@@ -523,7 +684,31 @@ public final class ReprojectionController {
 		long captureNanos = (this.lastCameraUpdateNanos > 0L && (now - this.lastCameraUpdateNanos) < 250_000_000L)
 				? this.lastCameraUpdateNanos
 				: now;
-		return new CameraPose(renderYaw, renderPitch, 0.0f, camera.getFov(), outputAspect, captureNanos, 0L);
+
+		Vec3 pos = (cameraState != null && cameraState.initialized && cameraState.pos != null)
+				? cameraState.pos
+				: camera.position();
+		Matrix4f viewRot = (cameraState != null && cameraState.initialized && cameraState.viewRotationMatrix != null)
+				? cameraState.viewRotationMatrix
+				: camera.getViewRotationMatrix(new Matrix4f());
+		Matrix4f proj = this.hasCapturedLevelProj
+				? this.capturedLevelProjMatrix
+				: ((cameraState != null && cameraState.initialized) ? cameraState.projectionMatrix : null);
+
+		return new CameraPose(
+				renderYaw,
+				renderPitch,
+				0.0f,
+				camera.getFov(),
+				outputAspect,
+				captureNanos,
+				0L,
+				pos.x,
+				pos.y,
+				pos.z,
+				viewRot,
+				proj,
+				this.poseSampler.getContinuityEpoch());
 	}
 
 	private boolean tryCopyWorldToMailbox(
@@ -551,8 +736,7 @@ public final class ReprojectionController {
 		return true;
 	}
 
-	private void captureIrisHandMaskIfActive(
-			VulkanDevice device, VulkanCommandEncoder vkEncoder, int width, int height) {
+	private void captureIrisDepthAndMask(VulkanDevice device, VulkanCommandEncoder vkEncoder, int width, int height) {
 		if (!this.irisCompat.isShaderPackInUse() || !this.handMaskPipeline.isInitialized()) {
 			return;
 		}
@@ -567,12 +751,61 @@ public final class ReprojectionController {
 				cmdBuf,
 				views.depthTex1View(),
 				views.depthTex2View(),
+				this.targets.worldDepthVkImageView(),
 				this.targets.handMaskVkImageView(),
 				width,
 				height,
-				HAND_MASK_DILATE_RADIUS);
+				IRIS_HAND_MASK_RADIUS,
+				HandMaskDilatePipeline.MODE_IRIS);
 		VK10.vkEndCommandBuffer(cmdBuf);
 		vkEncoder.execute(cmdBuf);
+		this.depthReadyThisFrame = true;
+		this.handMaskReadyThisFrame = true;
+	}
+
+	private void captureVanillaDepthNoHandFallback(
+			VulkanDevice device, VulkanCommandEncoder vkEncoder, RenderTarget mainTarget) {
+		if (!this.handMaskPipeline.isInitialized() || !this.targets.isInitialized()) {
+			return;
+		}
+		if (!this.vanillaPreHandDepthCaptured) {
+			if (!mainTarget.hasDepth() || mainTarget.getDepthTextureView() == null) {
+				return;
+			}
+			long mainDepthView = RenderPearlBridge.getVkImageView(mainTarget.getDepthTextureView());
+			if (mainDepthView == 0L) {
+				return;
+			}
+			VkCommandBuffer depthCmd = vkEncoder.allocateAndBeginTransientCommandBuffer();
+			this.handMaskPipeline.recordDispatch(
+					device,
+					depthCmd,
+					mainDepthView,
+					mainDepthView,
+					this.targets.worldDepthVkImageView(),
+					this.targets.handMaskVkImageView(),
+					mainTarget.width,
+					mainTarget.height,
+					0,
+					HandMaskDilatePipeline.MODE_VANILLA_DEPTH_ONLY);
+			VK10.vkEndCommandBuffer(depthCmd);
+			vkEncoder.execute(depthCmd);
+		}
+		VkCommandBuffer maskCmd = vkEncoder.allocateAndBeginTransientCommandBuffer();
+		this.handMaskPipeline.recordDispatch(
+				device,
+				maskCmd,
+				this.targets.worldDepthVkImageView(),
+				this.targets.worldDepthVkImageView(),
+				this.targets.worldDepthVkImageView(),
+				this.targets.handMaskVkImageView(),
+				mainTarget.width,
+				mainTarget.height,
+				0,
+				HandMaskDilatePipeline.MODE_NO_HAND_MASK);
+		VK10.vkEndCommandBuffer(maskCmd);
+		vkEncoder.execute(maskCmd);
+		this.depthReadyThisFrame = true;
 		this.handMaskReadyThisFrame = true;
 	}
 
@@ -583,10 +816,11 @@ public final class ReprojectionController {
 		this.activeAsyncWriteSlot = -1;
 		FrameMailbox.Slot slot = this.mailbox.getSlot(writeSlot);
 
-		if (this.hudDrawnThisFrame || this.handMaskReadyThisFrame) {
+		boolean copyDepth = this.depthReadyThisFrame && config.isSixDofEnabled();
+		if (this.hudDrawnThisFrame || this.handMaskReadyThisFrame || copyDepth) {
 			VkCommandBuffer cmdBuf = vkEncoder.allocateAndBeginTransientCommandBuffer();
 			this.mailboxPool.recordCopyOverlaysIntoSlot(
-					cmdBuf, this.targets, slot, this.hudDrawnThisFrame, this.handMaskReadyThisFrame);
+					cmdBuf, this.targets, slot, this.hudDrawnThisFrame, this.handMaskReadyThisFrame, copyDepth);
 			VK10.vkEndCommandBuffer(cmdBuf);
 			vkEncoder.execute(cmdBuf);
 		}
@@ -596,6 +830,7 @@ public final class ReprojectionController {
 		this.pendingPublishLayout = this.capturedWorldLayout;
 		this.pendingPublishHasHud = this.hudDrawnThisFrame;
 		this.pendingPublishHasHandMask = this.handMaskReadyThisFrame;
+		this.pendingPublishHasDepth = copyDepth;
 		this.pendingTakeover = !this.swapchainTakenOver;
 	}
 

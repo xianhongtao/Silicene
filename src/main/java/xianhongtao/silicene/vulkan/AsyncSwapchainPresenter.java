@@ -65,6 +65,7 @@ public final class AsyncSwapchainPresenter {
 			long acquireFence,
 			long finishedSemaphore,
 			ReprojectionComputePipeline pipeline,
+			Reprojection6DofPipeline pipeline6Dof,
 			MailboxGpuPool gpuPool,
 			FrameMailbox mailbox,
 			PoseSampler poseSampler,
@@ -129,16 +130,21 @@ public final class AsyncSwapchainPresenter {
 			int importedIdx = backBufIdx % importedImages.size();
 			long vkImportedImg = importedImages.getLong(importedIdx);
 
-			int slotIndex = ctx.mailbox()
-					.acquireLatestCompletedSlot(
-							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val);
-			if (slotIndex < 0) {
+			int[] slotPair = new int[2];
+			if (!ctx.mailbox()
+					.acquireLatestPair(
+							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
+							slotPair)) {
 				ctx.telemetry().recordNoSlotHit();
 				return Outcome.NO_SLOT_OR_BUSY;
 			}
+			int slotIndex = slotPair[0];
+			int historySlotIndex = slotPair[1];
 
 			try {
 				FrameMailbox.Slot slot = ctx.mailbox().getSlot(slotIndex);
+				FrameMailbox.Slot historySlot =
+						historySlotIndex >= 0 ? ctx.mailbox().getSlot(historySlotIndex) : null;
 				CameraPose renderPose = slot.renderPose;
 				CameraPose presentPose = resolvePresentPose(ctx, renderPose);
 				if (renderPose == null || presentPose == null || slot.worldImageView == 0L) {
@@ -156,27 +162,15 @@ public final class AsyncSwapchainPresenter {
 				int copyH = Math.min(slot.height, swapH);
 				int f = ctx.frameSlot();
 
-				ctx.pipeline()
-						.recordDispatchRaw(
-								dev,
-								ctx.cmdBuf(),
-								slot.worldImageView,
-								slot.hudImageView,
-								slot.hudImageView,
-								slot.handMaskImageView,
-								ctx.gpuPool().asyncOutputImageView(f),
-								slot.width,
-								slot.height,
-								slot.overscanScaleX,
-								slot.overscanScaleY,
-								slot.cropOffsetX,
-								slot.cropOffsetY,
-								renderPose,
-								presentPose,
-								slot.hasHud,
-								false,
-								slot.hasHandMask,
-								ReprojectionComputePipeline.FLAG_FLIP_Y_OUTPUT);
+				boolean used6Dof = dispatchReprojection(
+						ctx,
+						dev,
+						slot,
+						historySlot,
+						renderPose,
+						presentPose,
+						ctx.gpuPool().asyncOutputImageView(f),
+						ReprojectionComputePipeline.FLAG_FLIP_Y_OUTPUT);
 
 				recordCopyToSwapImage(
 						ctx.cmdBuf(), stack, ctx.gpuPool().asyncOutputImage(f), vkImportedImg, copyW, copyH);
@@ -234,7 +228,7 @@ public final class AsyncSwapchainPresenter {
 				long t5 = System.nanoTime();
 
 				ctx.telemetry().recordTimings(tVk - t0, t1 - tVk, 0L, t4 - t3, t5 - t4);
-				ctx.telemetry().recordPresentedFrame(renderPose, presentPose, slot, t5, ctx.guiOpen());
+				ctx.telemetry().recordPresentedFrame(renderPose, presentPose, slot, t5, ctx.guiOpen(), used6Dof);
 
 				if (presentHr < 0) {
 					Silicene.LOGGER.warn(
@@ -244,7 +238,7 @@ public final class AsyncSwapchainPresenter {
 				}
 				return Outcome.PRESENTED;
 			} finally {
-				ctx.mailbox().releaseReadSlot(slotIndex);
+				ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
 			}
 		}
 	}
@@ -297,9 +291,13 @@ public final class AsyncSwapchainPresenter {
 			int imageIndex = pImageIndex.get(0);
 			long swapImage = swapImages.getLong(imageIndex);
 
-			int slotIndex = ctx.mailbox()
-					.acquireLatestCompletedSlot(
-							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val);
+			int[] slotPair = new int[2];
+			ctx.mailbox()
+					.acquireLatestPair(
+							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
+							slotPair);
+			int slotIndex = slotPair[0];
+			int historySlotIndex = slotPair[1];
 			try {
 				VK10.vkResetFences(dev.vkDevice(), ctx.frameFence());
 				VK10.vkResetCommandBuffer(ctx.cmdBuf(), 0);
@@ -311,9 +309,12 @@ public final class AsyncSwapchainPresenter {
 				FrameMailbox.Slot telemetrySlot = null;
 				CameraPose telemetryRenderPose = null;
 				CameraPose telemetryPresentPose = null;
+				boolean telemetryUsed6Dof = false;
 
 				if (slotIndex >= 0) {
 					FrameMailbox.Slot slot = ctx.mailbox().getSlot(slotIndex);
+					FrameMailbox.Slot historySlot =
+							historySlotIndex >= 0 ? ctx.mailbox().getSlot(historySlotIndex) : null;
 					CameraPose renderPose = slot.renderPose;
 					CameraPose presentPose = resolvePresentPose(ctx, renderPose);
 					telemetrySlot = slot;
@@ -329,27 +330,15 @@ public final class AsyncSwapchainPresenter {
 						int copyH = Math.min(slot.height, swapH);
 						int f = ctx.frameSlot();
 
-						ctx.pipeline()
-								.recordDispatchRaw(
-										dev,
-										ctx.cmdBuf(),
-										slot.worldImageView,
-										slot.hudImageView,
-										slot.hudImageView,
-										slot.handMaskImageView,
-										ctx.gpuPool().asyncOutputImageView(f),
-										slot.width,
-										slot.height,
-										slot.overscanScaleX,
-										slot.overscanScaleY,
-										slot.cropOffsetX,
-										slot.cropOffsetY,
-										renderPose,
-										presentPose,
-										slot.hasHud,
-										false,
-										slot.hasHandMask,
-										extraFlags);
+						telemetryUsed6Dof = dispatchReprojection(
+								ctx,
+								dev,
+								slot,
+								historySlot,
+								renderPose,
+								presentPose,
+								ctx.gpuPool().asyncOutputImageView(f),
+								extraFlags);
 
 						recordCopyToSwapImage(
 								ctx.cmdBuf(), stack, ctx.gpuPool().asyncOutputImage(f), swapImage, copyW, copyH);
@@ -408,7 +397,12 @@ public final class AsyncSwapchainPresenter {
 				ctx.telemetry().recordTimings(t1 - t0, 0L, t2 - t1, t4 - t3, t5 - t4);
 				ctx.telemetry()
 						.recordPresentedFrame(
-								telemetryRenderPose, telemetryPresentPose, telemetrySlot, t5, ctx.guiOpen());
+								telemetryRenderPose,
+								telemetryPresentPose,
+								telemetrySlot,
+								t5,
+								ctx.guiOpen(),
+								telemetryUsed6Dof);
 
 				if (presentRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
 						|| presentRes == KHRSwapchain.VK_SUBOPTIMAL_KHR
@@ -417,11 +411,62 @@ public final class AsyncSwapchainPresenter {
 				}
 				return Outcome.PRESENTED;
 			} finally {
-				if (slotIndex >= 0) {
-					ctx.mailbox().releaseReadSlot(slotIndex);
-				}
+				ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
 			}
 		}
+	}
+
+	private static boolean dispatchReprojection(
+			FrameContext ctx,
+			VulkanDevice dev,
+			FrameMailbox.Slot slot,
+			FrameMailbox.Slot historySlot,
+			CameraPose renderPose,
+			CameraPose presentPose,
+			long outputView,
+			int extraFlags) {
+		boolean use6Dof = Silicene.getConfig().isSixDofEnabled()
+				&& ctx.pipeline6Dof() != null
+				&& ctx.pipeline6Dof().isInitialized()
+				&& slot.hasDepth
+				&& slot.worldDepthImageView != 0L
+				&& renderPose.has6DofMatrices()
+				&& hasSignificantTranslation(renderPose, presentPose);
+		if (use6Dof) {
+			ctx.pipeline6Dof()
+					.recordDispatchRaw(
+							dev, ctx.cmdBuf(), slot, historySlot, outputView, renderPose, presentPose, extraFlags);
+			return true;
+		}
+		ctx.pipeline()
+				.recordDispatchRaw(
+						dev,
+						ctx.cmdBuf(),
+						slot.worldImageView,
+						slot.hudImageView,
+						slot.hudImageView,
+						slot.handMaskImageView,
+						outputView,
+						slot.width,
+						slot.height,
+						slot.overscanScaleX,
+						slot.overscanScaleY,
+						slot.cropOffsetX,
+						slot.cropOffsetY,
+						renderPose,
+						presentPose,
+						slot.hasHud,
+						false,
+						slot.hasHandMask,
+						extraFlags);
+		return false;
+	}
+
+	private static boolean hasSignificantTranslation(CameraPose srcPose, CameraPose dstPose) {
+		double dx = srcPose.posX() - dstPose.posX();
+		double dy = srcPose.posY() - dstPose.posY();
+		double dz = srcPose.posZ() - dstPose.posZ();
+		return (dx * dx + dy * dy + dz * dz) >= 1.0e-8;
 	}
 
 	private static CameraPose resolvePresentPose(FrameContext ctx, CameraPose renderPose) {

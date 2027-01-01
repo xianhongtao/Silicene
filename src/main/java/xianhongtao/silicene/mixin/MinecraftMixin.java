@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.device.SurfaceException;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -94,11 +95,17 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "setLevel", at = @At("HEAD"))
 	private void silicene$onSetLevel(ClientLevel level, CallbackInfo ci) {
+		Silicene.getPoseSampler().incrementContinuityEpoch();
 		if (level == null) {
 			Silicene.getLifecycle().requestReset(ResetReason.DISCONNECT);
 		} else {
 			Silicene.getLifecycle().onLevelAttached();
 		}
+	}
+
+	@Inject(method = "setCameraEntity", at = @At("TAIL"))
+	private void silicene$onSetCameraEntity(Entity entity, CallbackInfo ci) {
+		Silicene.getController().onCameraEntityChanged();
 	}
 
 	@Inject(

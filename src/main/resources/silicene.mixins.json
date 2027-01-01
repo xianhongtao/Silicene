@@ -5,6 +5,7 @@
 	"mixins": [],
 	"client": [
 		"CameraMixin",
+		"ClientPacketListenerMixin",
 		"D3D12GpuSurfaceMixin",
 		"GameRendererMixin",
 		"GuiRendererMixin",
