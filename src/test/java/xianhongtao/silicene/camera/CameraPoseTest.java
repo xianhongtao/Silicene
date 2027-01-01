@@ -1,7 +1,9 @@
 package xianhongtao.silicene.camera;
 
 import org.joml.Matrix3f;
+import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -173,6 +175,110 @@ final class CameraPoseTest {
 		CameraPreRotation.Offset idleOffset = predictor.computeOffset(tRev + 30_000_000L, 1.0f);
 		assertEquals(0.0f, idleOffset.yawDeltaDeg(), 1e-5f);
 		assertEquals(0.0f, idleOffset.pitchDeltaDeg(), 1e-5f);
+	}
+
+	@Test
+	void relativeTranslationPreservesPrecisionAtHighWorldCoordinates() {
+		double base = 10_000_000.0;
+		CameraPose src =
+				new CameraPose(0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L, base, 64.0, -base, null, null, 1L);
+		CameraPose dst = new CameraPose(
+				0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 2L, 2L, base + 0.125, 64.25, -base - 0.5, null, null, 1L);
+
+		Vector3f delta = CameraPose.computeRelativeTranslation(src, dst, new Vector3f());
+		assertEquals(-0.125f, delta.x, 1e-6f);
+		assertEquals(-0.25f, delta.y, 1e-6f);
+		assertEquals(0.5f, delta.z, 1e-6f);
+	}
+
+	@Test
+	void worldViewRotationMatchesMinecraftForwardSouthConvention() {
+		// In Minecraft, yaw=0, pitch=0 looks toward +Z (South), which maps to -Z in view space.
+		CameraPose pose = new CameraPose(0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L);
+		Matrix4f viewRot = pose.computeWorldViewRotationMatrix(new Matrix4f());
+
+		Vector4f south = viewRot.transform(new Vector4f(0.0f, 0.0f, 10.0f, 1.0f));
+		assertEquals(0.0f, south.x, 1e-5f);
+		assertEquals(0.0f, south.y, 1e-5f);
+		assertEquals(-10.0f, south.z, 1e-5f);
+	}
+
+	@Test
+	void nominalProjectionScalesOverscanBackToOutputFov() {
+		Matrix4f worldProj =
+				new Matrix4f().setPerspective((float) Math.toRadians(90.0), 16.0f / 9.0f, 0.05f, 100.0f, true);
+		Matrix4f nominal = CameraPose.computeNominalProjection(worldProj, 1.2f, 1.15f, new Matrix4f());
+		assertEquals(worldProj.m00() * 1.2f, nominal.m00(), 1e-5f);
+		assertEquals(worldProj.m11() * 1.15f, nominal.m11(), 1e-5f);
+		assertEquals(worldProj.m22(), nominal.m22(), 1e-5f);
+		assertEquals(worldProj.m32(), nominal.m32(), 1e-5f);
+	}
+
+	@Test
+	void reanchorPreservingPendingRawEliminatesDriftWithoutSnapBack() {
+		PoseSampler sampler = new PoseSampler();
+		sampler.updateFromGameAngles(10.0f, 0.0f, true);
+		sampler.setRawInputActive(true);
+
+		// Simulate 12 deg raw input accumulated while ignoreFirstMove dropped it from player.getYRot().
+		sampler.addRawMouseAngleDelta(-12.0f, 3.0f);
+		assertEquals(-2.0f, sampler.getLatestPose().yawDeg(), 1e-5f);
+
+		// On turnPlayer, player.getYRot() is still 10.0 and only -0.5 deg arrived after drain.
+		// Re-anchoring must eliminate the 12 deg drift while preserving the -0.5 deg live pending delta.
+		CameraPose synced = sampler.reanchorPreservingPendingRaw(10.0f, 0.0f, -0.5f, 0.25f);
+		assertEquals(9.5f, synced.yawDeg(), 1e-5f);
+		assertEquals(0.25f, synced.pitchDeg(), 1e-5f);
+	}
+
+	@Test
+	void twoPointSkyRayCancelsBobViewTranslationInReversedZProjection() {
+		// Reversed-Z perspective (zFar=256, zNear=0.05) with bobView translation + roll/pitch baked in.
+		Matrix4f proj = new Matrix4f().setPerspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 256.0f, 0.05f, true);
+		Matrix4f bob = new Matrix4f()
+				.translate(0.05f, -0.05f, 0.0f)
+				.rotateZ((float) Math.toRadians(3.0))
+				.rotateX((float) Math.toRadians(5.0));
+		Matrix4f viewRot = new CameraPose(35.0f, -12.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L)
+				.computeWorldViewRotationMatrix(new Matrix4f());
+		Matrix4f vp = new Matrix4f(proj).mul(bob).mul(viewRot);
+		Matrix4f invVp = new Matrix4f(vp).invert();
+
+		float ndcX = -0.4f;
+		float ndcY = 0.6f;
+		Vector4f hNear = invVp.transform(new Vector4f(ndcX, ndcY, 0.5f, 1.0f));
+		Vector4f hFar = invVp.transform(new Vector4f(ndcX, ndcY, 0.01f, 1.0f));
+		Vector3f pNear = new Vector3f(hNear.x / hNear.w, hNear.y / hNear.w, hNear.z / hNear.w);
+		Vector3f pFar = new Vector3f(hFar.x / hFar.w, hFar.y / hFar.w, hFar.z / hFar.w);
+		Vector3f dir = pFar.sub(pNear, new Vector3f());
+
+		Vector4f reprojected = vp.transform(new Vector4f(dir.x, dir.y, dir.z, 0.0f));
+		assertTrue(reprojected.w > 0.0f);
+		assertEquals(ndcX, reprojected.x / reprojected.w, 1e-4f);
+		assertEquals(ndcY, reprojected.y / reprojected.w, 1e-4f);
+	}
+
+	@Test
+	void preservedTargetViewRotationKeepsIrisViewBobbingIntact() {
+		Matrix4f bob = new Matrix4f()
+				.translate(0.05f, -0.04f, 0.0f)
+				.rotateZ((float) Math.toRadians(3.0))
+				.rotateX((float) Math.toRadians(4.0));
+		CameraPose baseRender = new CameraPose(20.0f, -5.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L);
+		Matrix4f srcEuler = baseRender.computeEulerWorldViewRotationMatrix(new Matrix4f());
+		Matrix4f irisBobbedView = new Matrix4f(bob).mul(srcEuler);
+
+		CameraPose renderPose = new CameraPose(
+				20.0f, -5.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L, 0.0, 64.0, 0.0, irisBobbedView, null, 1L);
+		CameraPose presentPose =
+				new CameraPose(30.0f, -5.0f, 0.0f, 70.0f, 16.0f / 9.0f, 2L, 2L, 0.0, 64.0, 0.2, null, null, 1L);
+
+		Matrix4f srcOut = new Matrix4f();
+		Matrix4f dstOut = new Matrix4f();
+		CameraPose.computePreservedTargetViewRotation(renderPose, presentPose, srcOut, dstOut);
+
+		Matrix4f expectedDst = new Matrix4f(bob).mul(presentPose.computeEulerWorldViewRotationMatrix(new Matrix4f()));
+		assertTrue(dstOut.equals(expectedDst, 1e-5f), "Expected dstViewRot to preserve bobView matrix");
 	}
 
 	@Test

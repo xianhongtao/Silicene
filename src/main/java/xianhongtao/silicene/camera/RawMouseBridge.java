@@ -112,8 +112,25 @@ public final class RawMouseBridge {
 		return this.rawInput.isForwardingActive();
 	}
 
+	public boolean checkAndReclaimIfStolenBySdl() {
+		return this.rawInput.checkAndReclaimIfStolenBySdl();
+	}
+
 	public void drainPendingCounts(long[] outDxDy) {
 		this.rawInput.drainPendingGameCounts(outDxDy);
+	}
+
+	public void getPendingAngleDeltas(float[] outYawPitch) {
+		if (this.rawInput.isActive()) {
+			this.rawInput.getPendingAngleDeltas(outYawPitch);
+		} else {
+			outYawPitch[0] = 0.0f;
+			outYawPitch[1] = 0.0f;
+		}
+	}
+
+	public void clearPendingCounts() {
+		this.rawInput.clearPendingGameCounts();
 	}
 
 	public Win32RawMouseInput.ButtonEvent pollPendingButtonEvent() {

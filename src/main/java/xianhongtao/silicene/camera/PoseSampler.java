@@ -1,5 +1,8 @@
 package xianhongtao.silicene.camera;
 
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -12,6 +15,7 @@ public final class PoseSampler {
 	private final AtomicReference<CameraPose> latestPose = new AtomicReference<>();
 	private final AtomicReference<CameraPose> worldRenderPose = new AtomicReference<>();
 	private final AtomicLong sequence = new AtomicLong();
+	private final AtomicLong continuityEpoch = new AtomicLong(1L);
 
 	private volatile boolean rawInputActive;
 
@@ -23,6 +27,10 @@ public final class PoseSampler {
 	private float rollDeg;
 	private float fovYDeg = 70.0f;
 	private float aspect = 16.0f / 9.0f;
+	private double posX;
+	private double posY;
+	private double posZ;
+	private Matrix4f projMatrix;
 
 	public void setRawInputActive(boolean active) {
 		this.rawInputActive = active;
@@ -32,9 +40,18 @@ public final class PoseSampler {
 		return this.rawInputActive;
 	}
 
+	public long getContinuityEpoch() {
+		return this.continuityEpoch.get();
+	}
+
+	public long incrementContinuityEpoch() {
+		return this.continuityEpoch.incrementAndGet();
+	}
+
 	public CameraPose updateLatestPose(float yawDeg, float pitchDeg, float rollDeg, float fovYDeg, float aspect) {
 		long now = System.nanoTime();
 		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
 		CameraPose pose;
 		synchronized (this.lock) {
 			this.hasAnchor = true;
@@ -45,7 +62,7 @@ public final class PoseSampler {
 			this.rollDeg = rollDeg;
 			this.fovYDeg = fovYDeg;
 			this.aspect = aspect;
-			pose = new CameraPose(yawDeg, pitchDeg, rollDeg, fovYDeg, aspect, now, seq);
+			pose = buildPoseLocked(yawDeg, pitchDeg, now, seq, epoch);
 			this.latestPose.set(pose);
 		}
 		return pose;
@@ -53,6 +70,50 @@ public final class PoseSampler {
 
 	public CameraPose updateLatestAngles(float yawDeg, float pitchDeg) {
 		return updateFromGameAngles(yawDeg, pitchDeg, false);
+	}
+
+	/**
+	 * Updates the latest world position sampled on the MC main thread (for 6DoF translation).
+	 */
+	public void updateLatestPosition(double x, double y, double z) {
+		long now = System.nanoTime();
+		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
+		synchronized (this.lock) {
+			this.posX = x;
+			this.posY = y;
+			this.posZ = z;
+			if (this.hasAnchor) {
+				float targetYaw = this.anchorYawDeg + this.rawDeltaYawDeg;
+				float targetPitch = clampPitch(this.anchorPitchDeg + this.rawDeltaPitchDeg);
+				this.latestPose.set(buildPoseLocked(targetYaw, targetPitch, now, seq, epoch));
+			}
+		}
+	}
+
+	/**
+	 * Re-anchors the base game angles to the live player orientation after {@code MouseHandler.turnPlayer}
+	 * while preserving only the undrained raw mouse deltas that arrived after the last count drain.
+	 * This guarantees zero permanent drift between logical player facing (WASD) and async reprojection
+	 * even across {@code ignoreFirstMove} drops, teleports, or frame stutters, with zero snap-back.
+	 */
+	public CameraPose reanchorPreservingPendingRaw(
+			float gameYawDeg, float gamePitchDeg, float pendingRawYawDeg, float pendingRawPitchDeg) {
+		long now = System.nanoTime();
+		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
+		synchronized (this.lock) {
+			this.hasAnchor = true;
+			this.anchorYawDeg = gameYawDeg;
+			this.anchorPitchDeg = gamePitchDeg;
+			this.rawDeltaYawDeg = pendingRawYawDeg;
+			float targetPitch = clampPitch(gamePitchDeg + pendingRawPitchDeg);
+			this.rawDeltaPitchDeg = targetPitch - gamePitchDeg;
+			float targetYaw = gameYawDeg + this.rawDeltaYawDeg;
+			CameraPose pose = buildPoseLocked(targetYaw, targetPitch, now, seq, epoch);
+			this.latestPose.set(pose);
+			return pose;
+		}
 	}
 
 	/**
@@ -73,12 +134,13 @@ public final class PoseSampler {
 			}
 			long now = System.nanoTime();
 			long seq = this.sequence.incrementAndGet();
+			long epoch = this.continuityEpoch.get();
 			this.hasAnchor = true;
 			this.anchorYawDeg = yawDeg;
 			this.anchorPitchDeg = pitchDeg;
 			this.rawDeltaYawDeg = 0.0f;
 			this.rawDeltaPitchDeg = 0.0f;
-			CameraPose pose = new CameraPose(yawDeg, pitchDeg, this.rollDeg, this.fovYDeg, this.aspect, now, seq);
+			CameraPose pose = buildPoseLocked(yawDeg, pitchDeg, now, seq, epoch);
 			this.latestPose.set(pose);
 			return pose;
 		}
@@ -90,6 +152,7 @@ public final class PoseSampler {
 		}
 		long now = System.nanoTime();
 		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
 		synchronized (this.lock) {
 			if (!this.hasAnchor) {
 				return this.latestPose.get();
@@ -98,7 +161,7 @@ public final class PoseSampler {
 			float targetPitch = clampPitch(this.anchorPitchDeg + this.rawDeltaPitchDeg + dPitchDeg);
 			this.rawDeltaPitchDeg = targetPitch - this.anchorPitchDeg;
 			float targetYaw = this.anchorYawDeg + this.rawDeltaYawDeg;
-			CameraPose pose = new CameraPose(targetYaw, targetPitch, this.rollDeg, this.fovYDeg, this.aspect, now, seq);
+			CameraPose pose = buildPoseLocked(targetYaw, targetPitch, now, seq, epoch);
 			this.latestPose.set(pose);
 			return pose;
 		}
@@ -107,14 +170,14 @@ public final class PoseSampler {
 	public void clearRawDelta() {
 		long now = System.nanoTime();
 		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
 		synchronized (this.lock) {
 			if (this.hasAnchor) {
 				this.anchorYawDeg = this.anchorYawDeg + this.rawDeltaYawDeg;
 				this.anchorPitchDeg = clampPitch(this.anchorPitchDeg + this.rawDeltaPitchDeg);
 				this.rawDeltaYawDeg = 0.0f;
 				this.rawDeltaPitchDeg = 0.0f;
-				this.latestPose.set(new CameraPose(
-						this.anchorYawDeg, this.anchorPitchDeg, this.rollDeg, this.fovYDeg, this.aspect, now, seq));
+				this.latestPose.set(buildPoseLocked(this.anchorYawDeg, this.anchorPitchDeg, now, seq, epoch));
 			} else {
 				this.rawDeltaYawDeg = 0.0f;
 				this.rawDeltaPitchDeg = 0.0f;
@@ -124,9 +187,15 @@ public final class PoseSampler {
 
 	public void recordWorldRenderPose(CameraPose pose) {
 		this.worldRenderPose.set(pose);
+		long epoch = this.continuityEpoch.get();
 		synchronized (this.lock) {
 			this.fovYDeg = pose.fovYDeg();
 			this.aspect = pose.aspect();
+			this.posX = pose.posX();
+			this.posY = pose.posY();
+			this.posZ = pose.posZ();
+			Matrix4fc p = pose.projMatrix();
+			this.projMatrix = p != null ? new Matrix4f(p) : null;
 			if (!this.hasAnchor) {
 				this.hasAnchor = true;
 				this.anchorYawDeg = pose.yawDeg();
@@ -145,7 +214,13 @@ public final class PoseSampler {
 							pose.fovYDeg(),
 							pose.aspect(),
 							latest.timestampNanos(),
-							latest.sequence()));
+							latest.sequence(),
+							this.posX,
+							this.posY,
+							this.posZ,
+							null,
+							this.projMatrix,
+							epoch));
 				}
 			}
 		}
@@ -161,14 +236,36 @@ public final class PoseSampler {
 
 	public void clear() {
 		this.worldRenderPose.set(null);
+		this.continuityEpoch.incrementAndGet();
 		synchronized (this.lock) {
 			this.hasAnchor = false;
 			this.anchorYawDeg = 0.0f;
 			this.anchorPitchDeg = 0.0f;
 			this.rawDeltaYawDeg = 0.0f;
 			this.rawDeltaPitchDeg = 0.0f;
+			this.posX = 0.0;
+			this.posY = 0.0;
+			this.posZ = 0.0;
+			this.projMatrix = null;
 			this.latestPose.set(null);
 		}
+	}
+
+	private CameraPose buildPoseLocked(float yawDeg, float pitchDeg, long now, long seq, long epoch) {
+		return new CameraPose(
+				yawDeg,
+				pitchDeg,
+				this.rollDeg,
+				this.fovYDeg,
+				this.aspect,
+				now,
+				seq,
+				this.posX,
+				this.posY,
+				this.posZ,
+				null,
+				this.projMatrix,
+				epoch);
 	}
 
 	private static float clampPitch(float pitchDeg) {

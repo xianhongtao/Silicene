@@ -84,6 +84,8 @@ public final class Win32RawMouseInput {
 
 	private final AtomicLong pendingGameDX = new AtomicLong();
 	private final AtomicLong pendingGameDY = new AtomicLong();
+	private volatile long lastWmInputMoveNanos;
+	private volatile long lastReregisterRequestNanos;
 	private final ConcurrentLinkedQueue<ButtonEvent> pendingButtons = new ConcurrentLinkedQueue<>();
 	private final ConcurrentLinkedQueue<ScrollEvent> pendingScrolls = new ConcurrentLinkedQueue<>();
 
@@ -117,6 +119,11 @@ public final class Win32RawMouseInput {
 		outDxDy[1] = this.pendingGameDY.getAndSet(0L);
 	}
 
+	public void getPendingAngleDeltas(float[] outYawPitch) {
+		outYawPitch[0] = this.pendingGameDX.get() * this.degreesPerCountX;
+		outYawPitch[1] = this.pendingGameDY.get() * this.degreesPerCountY;
+	}
+
 	public void clearPendingGameCounts() {
 		this.pendingGameDX.set(0L);
 		this.pendingGameDY.set(0L);
@@ -135,11 +142,29 @@ public final class Win32RawMouseInput {
 	public void reregisterDevice() {
 		HWND hwnd = this.messageWindow;
 		if (this.running && hwnd != null) {
+			this.lastReregisterRequestNanos = System.nanoTime();
 			try {
 				User32.INSTANCE.PostMessage(hwnd, WM_REREGISTER, new WPARAM(0), new LPARAM(0));
 			} catch (Throwable ignored) {
 			}
 		}
+	}
+
+	/**
+	 * Detects when SDL3 silently reclaimed process-wide WM_INPUT registration (e.g. delayed WM_ACTIVATE
+	 * after Alt-Tab): if SDL3 is delivering moves while our sink has seen no WM_INPUT for >50ms,
+	 * re-register our device (throttled to 100ms) and return {@code true} so the caller does not drop
+	 * the live SDL3 move event while reclaiming.
+	 */
+	public boolean checkAndReclaimIfStolenBySdl() {
+		long now = System.nanoTime();
+		if ((now - this.lastWmInputMoveNanos) > 50_000_000L) {
+			if ((now - this.lastReregisterRequestNanos) > 100_000_000L) {
+				reregisterDevice();
+			}
+			return true;
+		}
+		return false;
 	}
 
 	public void setActive(boolean active, float degreesPerCountX, float degreesPerCountY) {
@@ -335,6 +360,7 @@ public final class Win32RawMouseInput {
 		int dx = rawBuf.getInt(headerSize + 12);
 		int dy = rawBuf.getInt(headerSize + 16);
 		if (dx != 0 || dy != 0) {
+			this.lastWmInputMoveNanos = System.nanoTime();
 			if (forward) {
 				this.pendingGameDX.addAndGet(dx);
 				this.pendingGameDY.addAndGet(dy);
