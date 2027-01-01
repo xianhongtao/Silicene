@@ -34,6 +34,7 @@ import xianhongtao.silicene.warp.FrameMailbox;
 import xianhongtao.silicene.warp.ReprojectionTelemetry;
 
 import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -46,7 +47,16 @@ import java.util.List;
 public final class AsyncSwapchainPresenter {
 	private static final long ACQUIRE_TIMEOUT_NANOS = 100_000_000L;
 
+	private final InFlightSlotTracker inFlightSlots;
 	private volatile long lastDxgiDoneFenceValue;
+
+	public AsyncSwapchainPresenter() {
+		this(1);
+	}
+
+	public AsyncSwapchainPresenter(int framesInFlight) {
+		this.inFlightSlots = new InFlightSlotTracker(framesInFlight);
+	}
 
 	public enum Outcome {
 		PRESENTED,
@@ -63,7 +73,7 @@ public final class AsyncSwapchainPresenter {
 			VkCommandBuffer cmdBuf,
 			long frameFence,
 			long acquireFence,
-			long finishedSemaphore,
+			long[] renderFinishedSemaphores,
 			Reprojection6DofPipeline pipeline6Dof,
 			MailboxGpuPool gpuPool,
 			FrameMailbox mailbox,
@@ -71,6 +81,77 @@ public final class AsyncSwapchainPresenter {
 			long timelineSemaphore,
 			boolean guiOpen,
 			ReprojectionTelemetry telemetry) {}
+
+	/**
+	 * Tracks mailbox read-slot pairs currently referenced by in-flight GPU submissions per frame slot.
+	 * Slots are only released after the corresponding frame fence completes or during drain/shutdown.
+	 */
+	public static final class InFlightSlotTracker {
+		private final int[] currentSlots;
+		private final int[] historySlots;
+
+		public InFlightSlotTracker(int framesInFlight) {
+			if (framesInFlight <= 0) {
+				throw new IllegalArgumentException("framesInFlight must be positive: " + framesInFlight);
+			}
+			this.currentSlots = new int[framesInFlight];
+			this.historySlots = new int[framesInFlight];
+			Arrays.fill(this.currentSlots, -1);
+			Arrays.fill(this.historySlots, -1);
+		}
+
+		public synchronized boolean hasInFlight(int frameSlot) {
+			return this.currentSlots[frameSlot] >= 0 || this.historySlots[frameSlot] >= 0;
+		}
+
+		public synchronized void recordSubmitted(int frameSlot, int currentSlot, int historySlot) {
+			this.currentSlots[frameSlot] = currentSlot;
+			this.historySlots[frameSlot] = historySlot;
+		}
+
+		public synchronized boolean releaseFrameSlot(int frameSlot, FrameMailbox mailbox) {
+			int current = this.currentSlots[frameSlot];
+			int history = this.historySlots[frameSlot];
+			this.currentSlots[frameSlot] = -1;
+			this.historySlots[frameSlot] = -1;
+			if (current >= 0 || history >= 0) {
+				if (mailbox != null) {
+					mailbox.releaseReadPair(current, history);
+				}
+				return true;
+			}
+			return false;
+		}
+
+		public synchronized int releaseAll(FrameMailbox mailbox) {
+			int released = 0;
+			for (int i = 0; i < this.currentSlots.length; i++) {
+				if (releaseFrameSlot(i, mailbox)) {
+					released++;
+				}
+			}
+			return released;
+		}
+	}
+
+	public boolean hasInFlightSlot(int frameSlot) {
+		return this.inFlightSlots.hasInFlight(frameSlot);
+	}
+
+	public boolean releaseInFlightSlot(int frameSlot, FrameMailbox mailbox) {
+		return this.inFlightSlots.releaseFrameSlot(frameSlot, mailbox);
+	}
+
+	public int releaseAllInFlightSlots(FrameMailbox mailbox) {
+		return this.inFlightSlots.releaseAll(mailbox);
+	}
+
+	public static long selectRenderFinishedSemaphore(long[] semaphores, int imageIndex) {
+		if (semaphores == null || imageIndex < 0 || imageIndex >= semaphores.length) {
+			return VK10.VK_NULL_HANDLE;
+		}
+		return semaphores[imageIndex];
+	}
 
 	public void resetDxgiFenceState() {
 		this.lastDxgiDoneFenceValue = 0L;
@@ -117,7 +198,14 @@ public final class AsyncSwapchainPresenter {
 		VulkanDevice dev = ctx.device();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long t0 = System.nanoTime();
-			VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
+			int waitRes = VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
+			if (waitRes != VK10.VK_SUCCESS) {
+				if (waitRes == VK10.VK_ERROR_DEVICE_LOST) {
+					this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
+				}
+				checkVk(waitRes, "vkWaitForFences(dxgi)");
+			}
+			this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
 			long tVk = System.nanoTime();
 			long prevD3dDone = this.lastDxgiDoneFenceValue;
 			if (prevD3dDone > 0L) {
@@ -139,6 +227,7 @@ public final class AsyncSwapchainPresenter {
 			}
 			int slotIndex = slotPair[0];
 			int historySlotIndex = slotPair[1];
+			boolean submitted = false;
 
 			try {
 				FrameMailbox.Slot slot = ctx.mailbox().getSlot(slotIndex);
@@ -193,6 +282,8 @@ public final class AsyncSwapchainPresenter {
 
 				long t3 = System.nanoTime();
 				submitVulkan(ctx, submitInfo, "vkQueueSubmit(dxgi)");
+				submitted = true;
+				this.inFlightSlots.recordSubmitted(ctx.frameSlot(), slotIndex, historySlotIndex);
 
 				int waitHr = d3dQueue.wait(d3dFence, vkSignalVal);
 				if (waitHr < 0) {
@@ -237,7 +328,9 @@ public final class AsyncSwapchainPresenter {
 				}
 				return Outcome.PRESENTED;
 			} finally {
-				ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
+				if (!submitted) {
+					ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
+				}
 			}
 		}
 	}
@@ -250,11 +343,14 @@ public final class AsyncSwapchainPresenter {
 		int swapFormat = surfAcc.silicene$getSwapchainImageFormat();
 		LongList swapImages = surfAcc.silicene$getSwapchainImages();
 		VkQueue presentQueue = surfAcc.silicene$getPresentQueue();
+		long[] finishedSemaphores = ctx.renderFinishedSemaphores();
 		if (swapchain == 0L
 				|| swapW <= 0
 				|| swapH <= 0
 				|| swapImages == null
 				|| swapImages.isEmpty()
+				|| finishedSemaphores == null
+				|| finishedSemaphores.length != swapImages.size()
 				|| surfAcc.silicene$isSwapchainOutOfDate()) {
 			return Outcome.NEEDS_RESET;
 		}
@@ -262,7 +358,14 @@ public final class AsyncSwapchainPresenter {
 		VulkanDevice dev = ctx.device();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long t0 = System.nanoTime();
-			VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
+			int waitRes = VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
+			if (waitRes != VK10.VK_SUCCESS) {
+				if (waitRes == VK10.VK_ERROR_DEVICE_LOST) {
+					this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
+				}
+				checkVk(waitRes, "vkWaitForFences(wsi)");
+			}
+			this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
 			long t1 = System.nanoTime();
 
 			VK10.vkResetFences(dev.vkDevice(), ctx.acquireFence());
@@ -288,6 +391,10 @@ public final class AsyncSwapchainPresenter {
 			long t2 = System.nanoTime();
 
 			int imageIndex = pImageIndex.get(0);
+			long finishedSemaphore = selectRenderFinishedSemaphore(finishedSemaphores, imageIndex);
+			if (finishedSemaphore == VK10.VK_NULL_HANDLE) {
+				return Outcome.NEEDS_RESET;
+			}
 			long swapImage = swapImages.getLong(imageIndex);
 
 			int[] slotPair = new int[2];
@@ -297,6 +404,7 @@ public final class AsyncSwapchainPresenter {
 							slotPair);
 			int slotIndex = slotPair[0];
 			int historySlotIndex = slotPair[1];
+			boolean submitted = false;
 			try {
 				VK10.vkResetFences(dev.vkDevice(), ctx.frameFence());
 				VK10.vkResetCommandBuffer(ctx.cmdBuf(), 0);
@@ -373,15 +481,17 @@ public final class AsyncSwapchainPresenter {
 						.sType$Default()
 						.waitSemaphoreCount(0)
 						.pCommandBuffers(stack.pointers(ctx.cmdBuf().address()))
-						.pSignalSemaphores(stack.longs(ctx.finishedSemaphore()));
+						.pSignalSemaphores(stack.longs(finishedSemaphore));
 
 				long t3 = System.nanoTime();
 				submitVulkan(ctx, submitInfo, "vkQueueSubmit(wsi)");
+				submitted = true;
+				this.inFlightSlots.recordSubmitted(ctx.frameSlot(), slotIndex, historySlotIndex);
 				long t4 = System.nanoTime();
 
 				VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)
 						.sType$Default()
-						.pWaitSemaphores(stack.longs(ctx.finishedSemaphore()))
+						.pWaitSemaphores(stack.longs(finishedSemaphore))
 						.swapchainCount(1)
 						.pSwapchains(stack.longs(swapchain))
 						.pImageIndices(pImageIndex);
@@ -410,7 +520,9 @@ public final class AsyncSwapchainPresenter {
 				}
 				return Outcome.PRESENTED;
 			} finally {
-				ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
+				if (!submitted) {
+					ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
+				}
 			}
 		}
 	}
