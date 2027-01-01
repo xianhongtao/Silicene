@@ -3,18 +3,12 @@ package xianhongtao.silicene.warp;
 import com.mojang.renderpearl.backend.vulkan.D3D12GpuSurface;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
-import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
 import com.sun.jna.Native;
 import com.sun.jna.win32.StdCallLibrary;
 import it.unimi.dsi.fastutil.longs.LongList;
 import net.minecraft.client.Minecraft;
-import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK10;
-import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
-import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
-import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import xianhongtao.silicene.Silicene;
 import xianhongtao.silicene.camera.PoseSampler;
@@ -22,9 +16,12 @@ import xianhongtao.silicene.mixin.accessor.VulkanGpuSurfaceAccessor;
 import xianhongtao.silicene.state.ReprojectionLifecycleManager;
 import xianhongtao.silicene.state.ResetReason;
 import xianhongtao.silicene.vulkan.AsyncSwapchainPresenter;
+import xianhongtao.silicene.vulkan.FrameSlotRing;
+import xianhongtao.silicene.vulkan.GpuLifecycleGate;
 import xianhongtao.silicene.vulkan.MailboxGpuPool;
 import xianhongtao.silicene.vulkan.RenderPearlBridge;
 import xianhongtao.silicene.vulkan.Reprojection6DofPipeline;
+import xianhongtao.silicene.vulkan.SerializedQueue;
 
 import java.nio.LongBuffer;
 import java.util.Locale;
@@ -32,9 +29,9 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongConsumer;
 
 /**
- * Dedicated consumer thread that owns frame pacing, Windows 1 ms timer boost, Vulkan command-pool
- * / fence / compute-pipeline resources, and delegates per-frame presentation to
- * {@link AsyncSwapchainPresenter} and metrics to {@link ReprojectionTelemetry}.
+ * Dedicated consumer thread that owns frame pacing, Windows 1 ms timer boost, and delegates
+ * per-frame Vulkan synchronization to {@link FrameSlotRing}, {@link SerializedQueue},
+ * {@link GpuLifecycleGate}, {@link AsyncSwapchainPresenter}, and {@link ReprojectionTelemetry}.
  */
 public final class AsyncReprojectionThread {
 	// Keep 1 frame in flight so late-latched poses present immediately without extra queueing latency.
@@ -51,6 +48,8 @@ public final class AsyncReprojectionThread {
 	private final FrameMailbox mailbox;
 	private final MailboxGpuPool gpuPool;
 	private final Reprojection6DofPipeline[] pipelines6Dof = new Reprojection6DofPipeline[FRAMES_IN_FLIGHT];
+	private final FrameSlotRing frameSlots = new FrameSlotRing(FRAMES_IN_FLIGHT);
+	private final GpuLifecycleGate lifecycleGate = new GpuLifecycleGate();
 	private final AsyncSwapchainPresenter presenter = new AsyncSwapchainPresenter(FRAMES_IN_FLIGHT);
 	private final ReprojectionTelemetry telemetry = new ReprojectionTelemetry();
 
@@ -66,16 +65,9 @@ public final class AsyncReprojectionThread {
 	private volatile long timelineSemaphore;
 
 	private Thread thread;
-	private VulkanQueue execQueue;
-	private boolean usingDedicatedComputeQueue;
-	private boolean sharesGraphicsQueue;
-	private long commandPool;
-	private final VkCommandBuffer[] commandBuffers = new VkCommandBuffer[FRAMES_IN_FLIGHT];
-	private final long[] frameFences = new long[FRAMES_IN_FLIGHT];
-	private final long[] acquireFences = new long[FRAMES_IN_FLIGHT];
+	private SerializedQueue serializedQueue;
 	private volatile long[] renderFinishedSemaphores = new long[0];
 	private long semaphoreSwapchainHandle;
-	private int frameSlotIndex;
 
 	public AsyncReprojectionThread(
 			ReprojectionLifecycleManager lifecycle,
@@ -136,18 +128,15 @@ public final class AsyncReprojectionThread {
 			VulkanDevice device, D3D12GpuSurface dxgiSurface, long timelineSemaphore) {
 		VulkanDevice previousDevice = this.device;
 		if (this.renderFinishedSemaphores.length > 0) {
-			boolean drained = true;
-			if (this.running && !this.paused) {
-				drained = pauseAndDrainInternal();
-			}
-			if (drained) {
-				destroyRenderFinishedSemaphoresLocked(previousDevice != null ? previousDevice : device);
-			} else {
-				Silicene.LOGGER.error(
-						"Skipping old WSI semaphore destruction after incomplete drain to avoid GPU use-after-free.");
-				this.renderFinishedSemaphores = new long[0];
-				this.semaphoreSwapchainHandle = 0L;
-			}
+			VulkanDevice destroyDev = previousDevice != null ? previousDevice : device;
+			this.lifecycleGate.runWhenDrained(
+					() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
+					() -> destroyRenderFinishedSemaphoresLocked(destroyDev),
+					() -> {
+						this.renderFinishedSemaphores = new long[0];
+						this.semaphoreSwapchainHandle = 0L;
+					},
+					"WSI-to-DXGI semaphore teardown");
 		}
 		this.device = device;
 		this.surface = null;
@@ -174,18 +163,15 @@ public final class AsyncReprojectionThread {
 			return;
 		}
 		if (this.renderFinishedSemaphores.length > 0) {
-			boolean drained = true;
-			if (this.running && !this.paused) {
-				drained = pauseAndDrainInternal();
-			}
-			if (drained) {
-				destroyRenderFinishedSemaphoresLocked(previousDevice != null ? previousDevice : device);
-			} else {
-				Silicene.LOGGER.error(
-						"Skipping old WSI semaphore destruction after incomplete drain to avoid GPU use-after-free.");
-				this.renderFinishedSemaphores = new long[0];
-				this.semaphoreSwapchainHandle = 0L;
-			}
+			VulkanDevice destroyDev = previousDevice != null ? previousDevice : device;
+			this.lifecycleGate.runWhenDrained(
+					() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
+					() -> destroyRenderFinishedSemaphoresLocked(destroyDev),
+					() -> {
+						this.renderFinishedSemaphores = new long[0];
+						this.semaphoreSwapchainHandle = 0L;
+					},
+					"WSI swapchain semaphore recreate");
 		}
 		if (device == null || swapchain == 0L || imageCount <= 0) {
 			return;
@@ -229,9 +215,10 @@ public final class AsyncReprojectionThread {
 	}
 
 	private void startLoopLocked(VulkanDevice device) {
-		if (this.commandPool == 0L) {
+		if (!this.frameSlots.isInitialized() || this.serializedQueue == null) {
 			initVulkanObjects(device);
 		}
+		this.serializedQueue.resetDeviceLost();
 		this.telemetry.resetWindow();
 
 		this.paused = false;
@@ -251,65 +238,19 @@ public final class AsyncReprojectionThread {
 			this.pipelines6Dof[i].init(device);
 		}
 
-		VulkanQueue graphics = device.graphicsQueue();
-		VulkanQueue compute = device.computeQueue();
-		boolean distinctCompute = compute != null
-				&& compute.vkQueue().address() != graphics.vkQueue().address();
-		if (distinctCompute) {
-			this.execQueue = compute;
-			this.usingDedicatedComputeQueue = true;
-			this.sharesGraphicsQueue = false;
+		this.serializedQueue = SerializedQueue.selectForDevice(device);
+		if (this.serializedQueue.isDedicatedCompute()) {
 			Silicene.LOGGER.info(
 					"Silicene async reprojection using dedicated compute queue (family {}, framesInFlight={}).",
-					compute.queueFamilyIndex(),
+					this.serializedQueue.queueFamilyIndex(),
 					FRAMES_IN_FLIGHT);
 		} else {
-			this.execQueue = graphics;
-			this.usingDedicatedComputeQueue = false;
-			this.sharesGraphicsQueue = true;
 			Silicene.LOGGER.info(
 					"Silicene async reprojection falling back to shared graphics queue (family {}, framesInFlight={}).",
-					graphics.queueFamilyIndex(),
+					this.serializedQueue.queueFamilyIndex(),
 					FRAMES_IN_FLIGHT);
 		}
-
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.calloc(stack)
-					.sType$Default()
-					.queueFamilyIndex(this.execQueue.queueFamilyIndex())
-					.flags(VK10.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
-			LongBuffer pPool = stack.mallocLong(1);
-			AsyncSwapchainPresenter.checkVk(
-					VK10.vkCreateCommandPool(device.vkDevice(), poolInfo, null, pPool), "vkCreateCommandPool");
-			this.commandPool = pPool.get(0);
-
-			VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
-					.sType$Default()
-					.commandPool(this.commandPool)
-					.level(VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-					.commandBufferCount(FRAMES_IN_FLIGHT);
-			PointerBuffer pCmd = stack.mallocPointer(FRAMES_IN_FLIGHT);
-			AsyncSwapchainPresenter.checkVk(
-					VK10.vkAllocateCommandBuffers(device.vkDevice(), allocInfo, pCmd), "vkAllocateCommandBuffers");
-
-			VkFenceCreateInfo signaledFence =
-					VkFenceCreateInfo.calloc(stack).sType$Default().flags(VK10.VK_FENCE_CREATE_SIGNALED_BIT);
-			VkFenceCreateInfo unsignaledFence =
-					VkFenceCreateInfo.calloc(stack).sType$Default().flags(0);
-			LongBuffer pHandle = stack.mallocLong(1);
-
-			for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-				this.commandBuffers[i] = new VkCommandBuffer(pCmd.get(i), device.vkDevice());
-				AsyncSwapchainPresenter.checkVk(
-						VK10.vkCreateFence(device.vkDevice(), signaledFence, null, pHandle), "vkCreateFence(submit)");
-				this.frameFences[i] = pHandle.get(0);
-				AsyncSwapchainPresenter.checkVk(
-						VK10.vkCreateFence(device.vkDevice(), unsignaledFence, null, pHandle),
-						"vkCreateFence(acquire)");
-				this.acquireFences[i] = pHandle.get(0);
-			}
-			this.frameSlotIndex = 0;
-		}
+		this.frameSlots.init(device, this.serializedQueue.queueFamilyIndex());
 	}
 
 	private void requestSwapchainResetOnRenderThread() {
@@ -372,14 +313,20 @@ public final class AsyncReprojectionThread {
 			VulkanDevice dev = this.device;
 			D3D12GpuSurface dxgi = this.dxgiSurface;
 			VulkanGpuSurface surf = this.surface;
+			SerializedQueue queue = this.serializedQueue;
 			long timelineSem = this.timelineSemaphore;
-			if (dev == null || (dxgi == null && surf == null) || timelineSem == 0L || !this.gpuPool.isInitialized()) {
+			if (dev == null
+					|| queue == null
+					|| queue.isDeviceLost()
+					|| (dxgi == null && surf == null)
+					|| timelineSem == 0L
+					|| !this.gpuPool.isInitialized()) {
 				LockSupport.parkNanos(IDLE_PARK_NANOS);
 				continue;
 			}
 
-			int f = this.frameSlotIndex;
-			if (!this.presenter.hasInFlightSlot(f)
+			int nextSlot = this.frameSlots.peekNextSlotIndex();
+			if (!this.frameSlots.hasInFlightSlot(nextSlot)
 					&& !this.mailbox.hasAnyCompletedSlot(
 							val -> RenderPearlBridge.queryTimelineCounter(dev, timelineSem) >= val)) {
 				this.telemetry.recordNoSlotHit();
@@ -387,18 +334,12 @@ public final class AsyncReprojectionThread {
 				continue;
 			}
 
-			this.frameSlotIndex = (this.frameSlotIndex + 1) % FRAMES_IN_FLIGHT;
 			AsyncSwapchainPresenter.FrameContext ctx = new AsyncSwapchainPresenter.FrameContext(
 					dev,
-					this.execQueue,
-					this.usingDedicatedComputeQueue,
-					this.sharesGraphicsQueue,
-					f,
-					this.commandBuffers[f],
-					this.frameFences[f],
-					this.acquireFences[f],
+					queue,
+					this.frameSlots,
 					this.renderFinishedSemaphores,
-					this.pipelines6Dof[f],
+					this.pipelines6Dof,
 					this.gpuPool,
 					this.mailbox,
 					this.poseSampler,
@@ -417,8 +358,12 @@ public final class AsyncReprojectionThread {
 				} else if (outcome == AsyncSwapchainPresenter.Outcome.NO_SLOT_OR_BUSY) {
 					LockSupport.parkNanos(IDLE_PARK_NANOS);
 				} else {
-					this.telemetry.maybeLog(target, isDxgi, this.usingDedicatedComputeQueue);
+					this.telemetry.maybeLog(target, isDxgi, queue.isDedicatedCompute());
 				}
+			} catch (SerializedQueue.DeviceLostException e) {
+				Silicene.LOGGER.error("Stopping async reprojection after Vulkan device loss.", e);
+				this.paused = true;
+				requestSwapchainResetOnRenderThread();
 			} catch (Throwable t) {
 				Silicene.LOGGER.error(
 						"Async {} reprojection frame failed; scheduling reset on render thread.",
@@ -448,48 +393,11 @@ public final class AsyncReprojectionThread {
 		if (this.inFrame) {
 			Silicene.LOGGER.warn("Async reprojection thread remained in frame after pauseAndDrain wait.");
 		}
-		boolean gpuDrained = waitFrameFencesAndRelease(this.device);
+		boolean gpuDrained = this.frameSlots.drainAll(this.device, this.mailbox, DRAIN_FENCE_TIMEOUT_NANOS);
 		if (gpuDrained) {
 			this.presenter.drainPendingDxgi(this.dxgiSurface);
 		}
 		return gpuDrained && !this.inFrame;
-	}
-
-	private boolean waitFrameFencesAndRelease(VulkanDevice dev) {
-		if (dev == null) {
-			this.presenter.releaseAllInFlightSlots(this.mailbox);
-			return true;
-		}
-		for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-			long fence = this.frameFences[i];
-			if (fence == 0L) {
-				this.presenter.releaseInFlightSlot(i, this.mailbox);
-				continue;
-			}
-			int waitRes = VK10.vkWaitForFences(dev.vkDevice(), fence, true, DRAIN_FENCE_TIMEOUT_NANOS);
-			if (waitRes == VK10.VK_SUCCESS) {
-				this.presenter.releaseInFlightSlot(i, this.mailbox);
-			} else if (waitRes == VK10.VK_TIMEOUT) {
-				Silicene.LOGGER.warn(
-						"Timed out after {} ms waiting for async reprojection frame fence {} during drain; aborting drain.",
-						DRAIN_FENCE_TIMEOUT_NANOS / 1_000_000L,
-						i);
-				return false;
-			} else if (waitRes == VK10.VK_ERROR_DEVICE_LOST) {
-				Silicene.LOGGER.error(
-						"Vulkan device lost while waiting for async reprojection frame fence {} during drain; aborting drain.",
-						i);
-				this.presenter.releaseAllInFlightSlots(this.mailbox);
-				return true;
-			} else {
-				Silicene.LOGGER.warn(
-						"vkWaitForFences returned VkResult={} for frame fence {} during drain; aborting drain.",
-						waitRes,
-						i);
-				return false;
-			}
-		}
-		return true;
 	}
 
 	static boolean isFenceWaitDrained(int vkResult) {
@@ -523,13 +431,15 @@ public final class AsyncReprojectionThread {
 		VulkanDevice vkDev = dev != null ? dev : this.device;
 		boolean gpuDrained = false;
 		if (threadStopped) {
-			gpuDrained = waitFrameFencesAndRelease(vkDev);
+			gpuDrained = this.frameSlots.drainAll(vkDev, this.mailbox, DRAIN_FENCE_TIMEOUT_NANOS);
 			if (gpuDrained) {
 				this.presenter.drainPendingDxgi(this.dxgiSurface);
 			}
 		}
 
-		if (!canDestroyVulkanResources(threadStopped, gpuDrained)) {
+		boolean safeToDestroy = canDestroyVulkanResources(threadStopped, gpuDrained);
+		this.lifecycleGate.flushDeferred(safeToDestroy, "stopAndDestroy");
+		if (!safeToDestroy) {
 			if (!threadStopped) {
 				Silicene.LOGGER.error(
 						"Async reprojection thread '{}' did not terminate within {} ms; skipping Vulkan resource destruction to avoid use-after-free.",
@@ -543,38 +453,22 @@ public final class AsyncReprojectionThread {
 			for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
 				this.pipelines6Dof[i] = new Reprojection6DofPipeline();
 			}
+			this.frameSlots.clearHandlesOnly();
 			this.renderFinishedSemaphores = new long[0];
 			this.semaphoreSwapchainHandle = 0L;
 		} else {
-			this.presenter.releaseAllInFlightSlots(this.mailbox);
+			this.frameSlots.destroy(vkDev, this.mailbox);
 			if (vkDev != null) {
 				for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					if (this.frameFences[i] != 0L) {
-						VK10.vkDestroyFence(vkDev.vkDevice(), this.frameFences[i], null);
-					}
-					if (this.acquireFences[i] != 0L) {
-						VK10.vkDestroyFence(vkDev.vkDevice(), this.acquireFences[i], null);
-					}
 					this.pipelines6Dof[i].destroy(vkDev);
 				}
 				destroyRenderFinishedSemaphoresLocked(vkDev);
-				if (this.commandPool != 0L) {
-					VK10.vkDestroyCommandPool(vkDev.vkDevice(), this.commandPool, null);
-				}
 			} else {
 				this.renderFinishedSemaphores = new long[0];
 				this.semaphoreSwapchainHandle = 0L;
 			}
 		}
-		for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-			this.frameFences[i] = 0L;
-			this.acquireFences[i] = 0L;
-			this.commandBuffers[i] = null;
-		}
-		this.commandPool = 0L;
-		this.execQueue = null;
-		this.usingDedicatedComputeQueue = false;
-		this.sharesGraphicsQueue = false;
+		this.serializedQueue = null;
 		this.device = null;
 		this.surface = null;
 		this.dxgiSurface = null;

@@ -4,7 +4,6 @@ import com.mojang.renderpearl.api.device.GpuSurface;
 import com.mojang.renderpearl.backend.vulkan.D3D12GpuSurface;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
-import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12CommandAllocator;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12CommandQueue;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12Fence;
@@ -15,12 +14,8 @@ import it.unimi.dsi.fastutil.longs.LongList;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
-import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
 import org.lwjgl.vulkan.VkImageCopy;
-import org.lwjgl.vulkan.VkImageMemoryBarrier;
-import org.lwjgl.vulkan.VkMemoryBarrier;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSubmitInfo;
@@ -38,7 +33,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Executes a single late-latched 3DoF reprojection compute dispatch and presents it via either:
+ * Executes a single late-latched 6DoF reprojection compute dispatch and presents it via either:
  * <ul>
  *     <li><b>Route B (Windows DXGI)</b>: Vulkan high-priority compute -> shared imported image -> D3D12 copy + DXGI Flip-Model present.</li>
  *     <li><b>Route A (Vulkan WSI)</b>: Vulkan acquire -> compute -> copy -> {@code vkQueuePresentKHR}.</li>
@@ -66,15 +61,10 @@ public final class AsyncSwapchainPresenter {
 
 	public record FrameContext(
 			VulkanDevice device,
-			VulkanQueue execQueue,
-			boolean usingDedicatedComputeQueue,
-			boolean sharesGraphicsQueue,
-			int frameSlot,
-			VkCommandBuffer cmdBuf,
-			long frameFence,
-			long acquireFence,
+			SerializedQueue queue,
+			FrameSlotRing frameSlots,
 			long[] renderFinishedSemaphores,
-			Reprojection6DofPipeline pipeline6Dof,
+			Reprojection6DofPipeline[] pipelines6Dof,
 			MailboxGpuPool gpuPool,
 			FrameMailbox mailbox,
 			PoseSampler poseSampler,
@@ -198,38 +188,31 @@ public final class AsyncSwapchainPresenter {
 		VulkanDevice dev = ctx.device();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long t0 = System.nanoTime();
-			int waitRes = VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
-			if (waitRes != VK10.VK_SUCCESS) {
-				if (waitRes == VK10.VK_ERROR_DEVICE_LOST) {
-					this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
+			try (FrameSlotRing.ActiveFrame frame =
+					ctx.frameSlots().acquireNext(dev, ctx.mailbox(), ctx.queue(), "vkWaitForFences(dxgi)")) {
+				long tVk = System.nanoTime();
+				long prevD3dDone = this.lastDxgiDoneFenceValue;
+				if (prevD3dDone > 0L) {
+					d3dFence.waitValue(prevD3dDone);
 				}
-				checkVk(waitRes, "vkWaitForFences(dxgi)");
-			}
-			this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
-			long tVk = System.nanoTime();
-			long prevD3dDone = this.lastDxgiDoneFenceValue;
-			if (prevD3dDone > 0L) {
-				d3dFence.waitValue(prevD3dDone);
-			}
-			long t1 = System.nanoTime();
+				long t1 = System.nanoTime();
 
-			int backBufIdx = swapchain.currentBackBufferIndex();
-			int importedIdx = backBufIdx % importedImages.size();
-			long vkImportedImg = importedImages.getLong(importedIdx);
+				int backBufIdx = swapchain.currentBackBufferIndex();
+				int importedIdx = backBufIdx % importedImages.size();
+				long vkImportedImg = importedImages.getLong(importedIdx);
 
-			int[] slotPair = new int[2];
-			if (!ctx.mailbox()
-					.acquireLatestPair(
-							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
-							slotPair)) {
-				ctx.telemetry().recordNoSlotHit();
-				return Outcome.NO_SLOT_OR_BUSY;
-			}
-			int slotIndex = slotPair[0];
-			int historySlotIndex = slotPair[1];
-			boolean submitted = false;
+				int[] slotPair = new int[2];
+				if (!ctx.mailbox()
+						.acquireLatestPair(
+								val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
+								slotPair)) {
+					ctx.telemetry().recordNoSlotHit();
+					return Outcome.NO_SLOT_OR_BUSY;
+				}
+				int slotIndex = slotPair[0];
+				int historySlotIndex = slotPair[1];
+				frame.attachMailboxPair(slotIndex, historySlotIndex);
 
-			try {
 				FrameMailbox.Slot slot = ctx.mailbox().getSlot(slotIndex);
 				FrameMailbox.Slot historySlot =
 						historySlotIndex >= 0 ? ctx.mailbox().getSlot(historySlotIndex) : null;
@@ -239,20 +222,16 @@ public final class AsyncSwapchainPresenter {
 					return Outcome.NO_SLOT_OR_BUSY;
 				}
 
-				VK10.vkResetFences(dev.vkDevice(), ctx.frameFence());
-				VK10.vkResetCommandBuffer(ctx.cmdBuf(), 0);
-				VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
-						.sType$Default()
-						.flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-				VK10.vkBeginCommandBuffer(ctx.cmdBuf(), beginInfo);
-
+				frame.beginOneTime(stack);
 				int copyW = Math.min(slot.width, swapW);
 				int copyH = Math.min(slot.height, swapH);
-				int f = ctx.frameSlot();
+				int f = frame.slotIndex();
 
 				boolean used6Dof = dispatchReprojection(
 						ctx,
 						dev,
+						f,
+						frame.commandBuffer(),
 						slot,
 						historySlot,
 						renderPose,
@@ -260,11 +239,13 @@ public final class AsyncSwapchainPresenter {
 						ctx.gpuPool().asyncOutputImageView(f),
 						Reprojection6DofPipeline.FLAG_FLIP_Y_OUTPUT);
 
+				TrackedVkImage importedTarget =
+						TrackedVkImage.wrapExternal(vkImportedImg, 0L, swapW, swapH, VK10.VK_IMAGE_LAYOUT_UNDEFINED);
 				recordCopyToSwapImage(
-						ctx.cmdBuf(), stack, ctx.gpuPool().asyncOutputImage(f), vkImportedImg, copyW, copyH);
-				recordReleaseToExternalQueue(
-						ctx.cmdBuf(), stack, ctx.execQueue().queueFamilyIndex(), vkImportedImg);
-				VK10.vkEndCommandBuffer(ctx.cmdBuf());
+						frame.commandBuffer(), stack, ctx.gpuPool().asyncOutputImage(f), importedTarget, copyW, copyH);
+				importedTarget.releaseToExternalQueue(
+						frame.commandBuffer(), stack, ctx.queue().queueFamilyIndex());
+				VK10.vkEndCommandBuffer(frame.commandBuffer());
 
 				long vkSignalVal = acc.silicene$getFenceValue() + 1L;
 				acc.silicene$setFenceValue(vkSignalVal);
@@ -277,13 +258,12 @@ public final class AsyncSwapchainPresenter {
 						.sType$Default()
 						.pNext(timelineInfo.address())
 						.waitSemaphoreCount(0)
-						.pCommandBuffers(stack.pointers(ctx.cmdBuf().address()))
+						.pCommandBuffers(stack.pointers(frame.commandBuffer().address()))
 						.pSignalSemaphores(stack.longs(vkImportedSem));
 
 				long t3 = System.nanoTime();
-				submitVulkan(ctx, submitInfo, "vkQueueSubmit(dxgi)");
-				submitted = true;
-				this.inFlightSlots.recordSubmitted(ctx.frameSlot(), slotIndex, historySlotIndex);
+				ctx.queue().submit(submitInfo, frame.frameFence(), "vkQueueSubmit(dxgi)");
+				frame.markSubmitted();
 
 				int waitHr = d3dQueue.wait(d3dFence, vkSignalVal);
 				if (waitHr < 0) {
@@ -327,10 +307,6 @@ public final class AsyncSwapchainPresenter {
 					return Outcome.NEEDS_RESET;
 				}
 				return Outcome.PRESENTED;
-			} finally {
-				if (!submitted) {
-					ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
-				}
 			}
 		}
 	}
@@ -358,61 +334,54 @@ public final class AsyncSwapchainPresenter {
 		VulkanDevice dev = ctx.device();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long t0 = System.nanoTime();
-			int waitRes = VK10.vkWaitForFences(dev.vkDevice(), ctx.frameFence(), true, Long.MAX_VALUE);
-			if (waitRes != VK10.VK_SUCCESS) {
-				if (waitRes == VK10.VK_ERROR_DEVICE_LOST) {
-					this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
+			try (FrameSlotRing.ActiveFrame frame =
+					ctx.frameSlots().acquireNext(dev, ctx.mailbox(), ctx.queue(), "vkWaitForFences(wsi)")) {
+				long t1 = System.nanoTime();
+
+				VK10.vkResetFences(dev.vkDevice(), frame.acquireFence());
+				IntBuffer pImageIndex = stack.mallocInt(1);
+				int acquireRes = KHRSwapchain.vkAcquireNextImageKHR(
+						dev.vkDevice(),
+						swapchain,
+						ACQUIRE_TIMEOUT_NANOS,
+						VK10.VK_NULL_HANDLE,
+						frame.acquireFence(),
+						pImageIndex);
+				if (acquireRes == VK10.VK_TIMEOUT || acquireRes == VK10.VK_NOT_READY) {
+					return Outcome.NO_SLOT_OR_BUSY;
 				}
-				checkVk(waitRes, "vkWaitForFences(wsi)");
-			}
-			this.inFlightSlots.releaseFrameSlot(ctx.frameSlot(), ctx.mailbox());
-			long t1 = System.nanoTime();
+				if (acquireRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+					return Outcome.NEEDS_RESET;
+				}
+				if (acquireRes == VK10.VK_ERROR_DEVICE_LOST) {
+					ctx.queue().tripDeviceLost("vkAcquireNextImageKHR");
+					throw new SerializedQueue.DeviceLostException("vkAcquireNextImageKHR failed: VK_ERROR_DEVICE_LOST");
+				}
+				if (acquireRes != VK10.VK_SUCCESS && acquireRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+					return Outcome.NO_SLOT_OR_BUSY;
+				}
 
-			VK10.vkResetFences(dev.vkDevice(), ctx.acquireFence());
-			IntBuffer pImageIndex = stack.mallocInt(1);
-			int acquireRes = KHRSwapchain.vkAcquireNextImageKHR(
-					dev.vkDevice(),
-					swapchain,
-					ACQUIRE_TIMEOUT_NANOS,
-					VK10.VK_NULL_HANDLE,
-					ctx.acquireFence(),
-					pImageIndex);
-			if (acquireRes == VK10.VK_TIMEOUT || acquireRes == VK10.VK_NOT_READY) {
-				return Outcome.NO_SLOT_OR_BUSY;
-			}
-			if (acquireRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-				return Outcome.NEEDS_RESET;
-			}
-			if (acquireRes != VK10.VK_SUCCESS && acquireRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-				return Outcome.NO_SLOT_OR_BUSY;
-			}
+				VK10.vkWaitForFences(dev.vkDevice(), frame.acquireFence(), true, Long.MAX_VALUE);
+				long t2 = System.nanoTime();
 
-			VK10.vkWaitForFences(dev.vkDevice(), ctx.acquireFence(), true, Long.MAX_VALUE);
-			long t2 = System.nanoTime();
+				int imageIndex = pImageIndex.get(0);
+				long finishedSemaphore = selectRenderFinishedSemaphore(finishedSemaphores, imageIndex);
+				if (finishedSemaphore == VK10.VK_NULL_HANDLE) {
+					return Outcome.NEEDS_RESET;
+				}
+				TrackedVkImage swapTarget = TrackedVkImage.wrapExternal(
+						swapImages.getLong(imageIndex), 0L, swapW, swapH, VK10.VK_IMAGE_LAYOUT_UNDEFINED);
 
-			int imageIndex = pImageIndex.get(0);
-			long finishedSemaphore = selectRenderFinishedSemaphore(finishedSemaphores, imageIndex);
-			if (finishedSemaphore == VK10.VK_NULL_HANDLE) {
-				return Outcome.NEEDS_RESET;
-			}
-			long swapImage = swapImages.getLong(imageIndex);
+				int[] slotPair = new int[2];
+				ctx.mailbox()
+						.acquireLatestPair(
+								val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
+								slotPair);
+				int slotIndex = slotPair[0];
+				int historySlotIndex = slotPair[1];
+				frame.attachMailboxPair(slotIndex, historySlotIndex);
 
-			int[] slotPair = new int[2];
-			ctx.mailbox()
-					.acquireLatestPair(
-							val -> RenderPearlBridge.queryTimelineCounter(dev, ctx.timelineSemaphore()) >= val,
-							slotPair);
-			int slotIndex = slotPair[0];
-			int historySlotIndex = slotPair[1];
-			boolean submitted = false;
-			try {
-				VK10.vkResetFences(dev.vkDevice(), ctx.frameFence());
-				VK10.vkResetCommandBuffer(ctx.cmdBuf(), 0);
-				VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
-						.sType$Default()
-						.flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-				VK10.vkBeginCommandBuffer(ctx.cmdBuf(), beginInfo);
-
+				frame.beginOneTime(stack);
 				FrameMailbox.Slot telemetrySlot = null;
 				CameraPose telemetryRenderPose = null;
 				CameraPose telemetryPresentPose = null;
@@ -435,11 +404,13 @@ public final class AsyncSwapchainPresenter {
 								| (swapRB ? Reprojection6DofPipeline.FLAG_SWAP_RB : 0);
 						int copyW = Math.min(slot.width, swapW);
 						int copyH = Math.min(slot.height, swapH);
-						int f = ctx.frameSlot();
+						int f = frame.slotIndex();
 
 						telemetryUsed6Dof = dispatchReprojection(
 								ctx,
 								dev,
+								f,
+								frame.commandBuffer(),
 								slot,
 								historySlot,
 								renderPose,
@@ -448,45 +419,26 @@ public final class AsyncSwapchainPresenter {
 								extraFlags);
 
 						recordCopyToSwapImage(
-								ctx.cmdBuf(), stack, ctx.gpuPool().asyncOutputImage(f), swapImage, copyW, copyH);
-						recordTransitionToPresent(
-								ctx.cmdBuf(),
+								frame.commandBuffer(),
 								stack,
-								swapImage,
-								VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-								VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
-								VK10.VK_ACCESS_TRANSFER_WRITE_BIT);
-					} else {
-						recordTransitionToPresent(
-								ctx.cmdBuf(),
-								stack,
-								swapImage,
-								VK10.VK_IMAGE_LAYOUT_UNDEFINED,
-								VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-								0);
+								ctx.gpuPool().asyncOutputImage(f),
+								swapTarget,
+								copyW,
+								copyH);
 					}
-				} else {
-					recordTransitionToPresent(
-							ctx.cmdBuf(),
-							stack,
-							swapImage,
-							VK10.VK_IMAGE_LAYOUT_UNDEFINED,
-							VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-							0);
 				}
-
-				VK10.vkEndCommandBuffer(ctx.cmdBuf());
+				swapTarget.transition(frame.commandBuffer(), stack, TrackedVkImage.Usage.PRESENT_SRC);
+				VK10.vkEndCommandBuffer(frame.commandBuffer());
 
 				VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack)
 						.sType$Default()
 						.waitSemaphoreCount(0)
-						.pCommandBuffers(stack.pointers(ctx.cmdBuf().address()))
+						.pCommandBuffers(stack.pointers(frame.commandBuffer().address()))
 						.pSignalSemaphores(stack.longs(finishedSemaphore));
 
 				long t3 = System.nanoTime();
-				submitVulkan(ctx, submitInfo, "vkQueueSubmit(wsi)");
-				submitted = true;
-				this.inFlightSlots.recordSubmitted(ctx.frameSlot(), slotIndex, historySlotIndex);
+				ctx.queue().submit(submitInfo, frame.frameFence(), "vkQueueSubmit(wsi)");
+				frame.markSubmitted();
 				long t4 = System.nanoTime();
 
 				VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)
@@ -497,10 +449,10 @@ public final class AsyncSwapchainPresenter {
 						.pImageIndices(pImageIndex);
 
 				VkQueue effectivePresentQueue =
-						(ctx.usingDedicatedComputeQueue() && VulkanPriorityHelper.canComputeQueuePresent())
-								? ctx.execQueue().vkQueue()
+						(ctx.queue().isDedicatedCompute() && VulkanPriorityHelper.canComputeQueuePresent())
+								? ctx.queue().execQueue().vkQueue()
 								: presentQueue;
-				int presentRes = presentVulkanQueue(dev, effectivePresentQueue, presentInfo);
+				int presentRes = ctx.queue().present(dev, effectivePresentQueue, presentInfo);
 				long t5 = System.nanoTime();
 
 				ctx.telemetry().recordTimings(t1 - t0, 0L, t2 - t1, t4 - t3, t5 - t4);
@@ -513,16 +465,15 @@ public final class AsyncSwapchainPresenter {
 								ctx.guiOpen(),
 								telemetryUsed6Dof);
 
+				if (presentRes == VK10.VK_ERROR_DEVICE_LOST) {
+					throw new SerializedQueue.DeviceLostException("vkQueuePresentKHR failed: VK_ERROR_DEVICE_LOST");
+				}
 				if (presentRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
 						|| presentRes == KHRSwapchain.VK_SUBOPTIMAL_KHR
 						|| acquireRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
 					return Outcome.NEEDS_RESET;
 				}
 				return Outcome.PRESENTED;
-			} finally {
-				if (!submitted) {
-					ctx.mailbox().releaseReadPair(slotIndex, historySlotIndex);
-				}
 			}
 		}
 	}
@@ -530,22 +481,23 @@ public final class AsyncSwapchainPresenter {
 	private static boolean dispatchReprojection(
 			FrameContext ctx,
 			VulkanDevice dev,
+			int frameSlot,
+			VkCommandBuffer cmdBuf,
 			FrameMailbox.Slot slot,
 			FrameMailbox.Slot historySlot,
 			CameraPose renderPose,
 			CameraPose presentPose,
 			long outputView,
 			int extraFlags) {
-		if (ctx.pipeline6Dof() == null
-				|| !ctx.pipeline6Dof().isInitialized()
+		Reprojection6DofPipeline pipeline = ctx.pipelines6Dof()[frameSlot];
+		if (pipeline == null
+				|| !pipeline.isInitialized()
 				|| !slot.hasDepth
 				|| slot.worldDepthImageView == 0L
 				|| !renderPose.has6DofMatrices()) {
 			return false;
 		}
-		ctx.pipeline6Dof()
-				.recordDispatchRaw(
-						dev, ctx.cmdBuf(), slot, historySlot, outputView, renderPose, presentPose, extraFlags);
+		pipeline.recordDispatchRaw(dev, cmdBuf, slot, historySlot, outputView, renderPose, presentPose, extraFlags);
 		return true;
 	}
 
@@ -555,33 +507,6 @@ public final class AsyncSwapchainPresenter {
 		}
 		CameraPose presentPose = ctx.poseSampler().samplePresentPose();
 		return presentPose != null ? presentPose : renderPose;
-	}
-
-	private static void submitVulkan(FrameContext ctx, VkSubmitInfo submitInfo, String label) {
-		if (ctx.sharesGraphicsQueue()) {
-			RenderPearlBridge.QUEUE_LOCK.lock();
-			try {
-				checkVk(VK10.vkQueueSubmit(ctx.execQueue().vkQueue(), submitInfo, ctx.frameFence()), label);
-			} finally {
-				RenderPearlBridge.QUEUE_LOCK.unlock();
-			}
-		} else {
-			checkVk(VK10.vkQueueSubmit(ctx.execQueue().vkQueue(), submitInfo, ctx.frameFence()), label);
-		}
-	}
-
-	private static int presentVulkanQueue(VulkanDevice dev, VkQueue presentQueue, VkPresentInfoKHR presentInfo) {
-		boolean sharesGraphics =
-				(presentQueue.address() == dev.graphicsQueue().vkQueue().address());
-		if (sharesGraphics) {
-			RenderPearlBridge.QUEUE_LOCK.lock();
-			try {
-				return KHRSwapchain.vkQueuePresentKHR(presentQueue, presentInfo);
-			} finally {
-				RenderPearlBridge.QUEUE_LOCK.unlock();
-			}
-		}
-		return KHRSwapchain.vkQueuePresentKHR(presentQueue, presentInfo);
 	}
 
 	private static int presentDxgiSwapchain(DXGISwapchain3 swapchain, GpuSurface.PresentMode mode) {
@@ -595,112 +520,21 @@ public final class AsyncSwapchainPresenter {
 	}
 
 	private static void recordCopyToSwapImage(
-			VkCommandBuffer cmdBuf, MemoryStack stack, long srcOutputImage, long dstSwapImage, int copyW, int copyH) {
-		VkImageMemoryBarrier.Buffer toTransferDst = VkImageMemoryBarrier.calloc(1, stack)
-				.sType$Default()
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(dstSwapImage)
-				.srcAccessMask(0)
-				.dstAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT);
-		toTransferDst
-				.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		VK10.vkCmdPipelineBarrier(
-				cmdBuf,
-				VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-				VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
-				0,
-				null,
-				null,
-				toTransferDst);
-
-		VkImageCopy.Buffer copy = VkImageCopy.calloc(1, stack);
-		copy.srcSubresource()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.mipLevel(0)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		copy.dstSubresource()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.mipLevel(0)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		copy.extent().width(copyW).height(copyH).depth(1);
-
+			VkCommandBuffer cmdBuf,
+			MemoryStack stack,
+			long srcOutputImage,
+			TrackedVkImage dstSwapTarget,
+			int copyW,
+			int copyH) {
+		dstSwapTarget.transition(cmdBuf, stack, TrackedVkImage.Usage.TRANSFER_DST);
+		VkImageCopy.Buffer copy = VkComputeHelper.makeColorCopyRegion(stack, copyW, copyH);
 		VK10.vkCmdCopyImage(
 				cmdBuf,
 				srcOutputImage,
 				VK10.VK_IMAGE_LAYOUT_GENERAL,
-				dstSwapImage,
-				VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				dstSwapTarget.image(),
+				dstSwapTarget.currentLayout(),
 				copy);
-	}
-
-	private static void recordReleaseToExternalQueue(
-			VkCommandBuffer cmdBuf, MemoryStack stack, int srcQueueFamilyIndex, long vkImportedImage) {
-		VkImageMemoryBarrier.Buffer toExternal = VkImageMemoryBarrier.calloc(1, stack)
-				.sType$Default()
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.srcQueueFamilyIndex(srcQueueFamilyIndex)
-				.dstQueueFamilyIndex(VK11.VK_QUEUE_FAMILY_EXTERNAL)
-				.image(vkImportedImage)
-				.srcAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
-				.dstAccessMask(0);
-		toExternal
-				.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-
-		VkMemoryBarrier.Buffer memBarrier = VkMemoryBarrier.calloc(1, stack)
-				.sType$Default()
-				.srcAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
-				.dstAccessMask(VK10.VK_ACCESS_MEMORY_READ_BIT | VK10.VK_ACCESS_MEMORY_WRITE_BIT);
-
-		VK10.vkCmdPipelineBarrier(
-				cmdBuf,
-				VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-				0,
-				memBarrier,
-				null,
-				toExternal);
-	}
-
-	private static void recordTransitionToPresent(
-			VkCommandBuffer cmdBuf,
-			MemoryStack stack,
-			long swapImage,
-			int oldLayout,
-			int srcStageMask,
-			int srcAccessMask) {
-		VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack)
-				.sType$Default()
-				.oldLayout(oldLayout)
-				.newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(swapImage)
-				.srcAccessMask(srcAccessMask)
-				.dstAccessMask(0);
-		barrier.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		VK10.vkCmdPipelineBarrier(
-				cmdBuf, srcStageMask, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, null, null, barrier);
 	}
 
 	public static void checkVk(int result, String call) {

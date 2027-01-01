@@ -17,9 +17,7 @@ public final class MailboxGpuPool {
 	private int outputWidth;
 	private int outputHeight;
 
-	private final long[] asyncOutputImages = new long[ASYNC_OUTPUT_COUNT];
-	private final long[] asyncOutputAllocations = new long[ASYNC_OUTPUT_COUNT];
-	private final long[] asyncOutputImageViews = new long[ASYNC_OUTPUT_COUNT];
+	private final TrackedVkImage[] asyncOutputs = new TrackedVkImage[ASYNC_OUTPUT_COUNT];
 
 	public int worldWidth() {
 		return this.worldWidth;
@@ -37,16 +35,23 @@ public final class MailboxGpuPool {
 		return this.outputHeight;
 	}
 
+	public TrackedVkImage asyncOutput(int frameIndex) {
+		return this.asyncOutputs[frameIndex % ASYNC_OUTPUT_COUNT];
+	}
+
 	public long asyncOutputImage(int frameIndex) {
-		return this.asyncOutputImages[frameIndex % ASYNC_OUTPUT_COUNT];
+		TrackedVkImage img = this.asyncOutputs[frameIndex % ASYNC_OUTPUT_COUNT];
+		return img != null ? img.image() : 0L;
 	}
 
 	public long asyncOutputImageView(int frameIndex) {
-		return this.asyncOutputImageViews[frameIndex % ASYNC_OUTPUT_COUNT];
+		TrackedVkImage img = this.asyncOutputs[frameIndex % ASYNC_OUTPUT_COUNT];
+		return img != null ? img.imageView() : 0L;
 	}
 
 	public boolean isInitialized() {
-		return this.asyncOutputImages[0] != 0L && this.asyncOutputImageViews[0] != 0L;
+		TrackedVkImage first = this.asyncOutputs[0];
+		return first != null && first.image() != 0L && first.imageView() != 0L;
 	}
 
 	public void ensureSize(
@@ -91,7 +96,7 @@ public final class MailboxGpuPool {
 
 			for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
 				// Transitioned to GENERAL on graphicsQueue during init and written/copied on computeQueue.
-				long[] out = VkComputeHelper.createImage2D(
+				TrackedVkImage out = TrackedVkImage.createOwned(
 						device,
 						stack,
 						outputWidth,
@@ -102,11 +107,13 @@ public final class MailboxGpuPool {
 								| VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"async_output_" + i);
-				this.asyncOutputImages[i] = out[0];
-				this.asyncOutputAllocations[i] = out[1];
-				this.asyncOutputImageViews[i] = out[2];
-				VkComputeHelper.fillGeneralBarrier(
-						barriers.get(barrierIdx++), this.asyncOutputImages[i], mailboxAccess);
+				this.asyncOutputs[i] = out;
+				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), out.image(), mailboxAccess);
+				out.assumeState(
+						VK10.VK_IMAGE_LAYOUT_GENERAL,
+						VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
+						mailboxAccess,
+						false);
 			}
 
 			// Mailbox textures are written on graphicsFamily and sampled on computeFamily;
@@ -260,16 +267,10 @@ public final class MailboxGpuPool {
 
 	public void destroy(VulkanDevice device, FrameMailbox mailbox) {
 		for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
-			if (device != null) {
-				VkComputeHelper.destroyImage(
-						device,
-						this.asyncOutputImages[i],
-						this.asyncOutputAllocations[i],
-						this.asyncOutputImageViews[i]);
+			if (this.asyncOutputs[i] != null) {
+				this.asyncOutputs[i].destroy(device);
+				this.asyncOutputs[i] = null;
 			}
-			this.asyncOutputImages[i] = 0L;
-			this.asyncOutputAllocations[i] = 0L;
-			this.asyncOutputImageViews[i] = 0L;
 		}
 
 		for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {

@@ -30,7 +30,7 @@ import java.nio.LongBuffer;
 
 /**
  * Shared low-level Vulkan resource creation, descriptor writing, barrier recording,
- * and teardown helpers for Silicene compute pipelines and GPU image pools.
+ * checked compute dispatch, and teardown helpers for Silicene compute pipelines and GPU image pools.
  */
 final class VkComputeHelper {
 	private VkComputeHelper() {}
@@ -262,6 +262,27 @@ final class VkComputeHelper {
 				.layerCount(1);
 		region.extent().width(width).height(height).depth(1);
 		return region;
+	}
+
+	static int computeWorkgroupCount(int extent, int workgroupSize) {
+		if (extent <= 0 || workgroupSize <= 0) {
+			return 0;
+		}
+		return (extent + workgroupSize - 1) / workgroupSize;
+	}
+
+	static boolean dispatchChecked(VkCommandBuffer cmdBuf, int width, int height, int workgroupSize) {
+		int groupsX = computeWorkgroupCount(width, workgroupSize);
+		int groupsY = computeWorkgroupCount(height, workgroupSize);
+		if (groupsX <= 0 || groupsY <= 0) {
+			return false;
+		}
+		VK10.vkCmdDispatch(cmdBuf, groupsX, groupsY, 1);
+		return true;
+	}
+
+	static float sanitizeFinite(float value, float fallback) {
+		return Float.isFinite(value) ? value : fallback;
 	}
 
 	static void destroyPipelineTriple(VulkanDevice device, long pipeline, long layout, long setLayout) {
