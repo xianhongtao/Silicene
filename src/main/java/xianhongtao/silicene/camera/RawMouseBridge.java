@@ -104,8 +104,8 @@ public final class RawMouseBridge {
 
 	private void reanchorToCameraFallback(Minecraft mc) {
 		boolean mirrored = mc.options.getCameraType().isMirrored();
-		float fallbackYaw = mc.player.getYRot() + (mirrored ? 180.0f : 0.0f);
-		float fallbackPitch = mirrored ? -mc.player.getXRot() : mc.player.getXRot();
+		float fallbackYaw = CameraTracker.toCameraYaw(mc.player.getYRot(), mirrored);
+		float fallbackPitch = CameraTracker.toCameraPitch(mc.player.getXRot(), mirrored);
 		this.poseSampler.reanchorToLastCameraBaseOrFallback(fallbackYaw, fallbackPitch);
 	}
 

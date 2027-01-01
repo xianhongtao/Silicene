@@ -45,6 +45,7 @@ public final class PoseSampler {
 	private double pivotX;
 	private double pivotY;
 	private double pivotZ;
+	private final double[] orbitLockedScratch = new double[3];
 	private Matrix4f projMatrix;
 
 	public void setRawInputActive(boolean active) {
@@ -107,13 +108,12 @@ public final class PoseSampler {
 		double camZ = sample.z();
 		OrbitState orbit = this.orbitState.get();
 		if (orbit.active() && orbit.distance() > MIN_ORBIT_DISTANCE) {
-			double yawRad = Math.toRadians(latest.yawDeg());
-			double pitchRad = Math.toRadians(latest.pitchDeg());
-			double cosPitch = Math.cos(pitchRad);
-			double d = orbit.distance();
-			camX = sample.x() + d * cosPitch * Math.sin(yawRad);
-			camY = sample.y() + d * Math.sin(pitchRad);
-			camZ = sample.z() - d * cosPitch * Math.cos(yawRad);
+			double[] orbited = new double[3];
+			computeOrbitCameraPosition(
+					sample.x(), sample.y(), sample.z(), latest.yawDeg(), latest.pitchDeg(), orbit.distance(), orbited);
+			camX = orbited[0];
+			camY = orbited[1];
+			camZ = orbited[2];
 		}
 		return new CameraPose(
 				latest.yawDeg(),
@@ -353,13 +353,17 @@ public final class PoseSampler {
 					double camY = this.posY;
 					double camZ = this.posZ;
 					if (this.orbitActive && this.orbitDistance > MIN_ORBIT_DISTANCE) {
-						double yawRad = Math.toRadians(latest.yawDeg());
-						double pitchRad = Math.toRadians(latest.pitchDeg());
-						double cosPitch = Math.cos(pitchRad);
-						double d = this.orbitDistance;
-						camX = this.pivotX + d * cosPitch * Math.sin(yawRad);
-						camY = this.pivotY + d * Math.sin(pitchRad);
-						camZ = this.pivotZ - d * cosPitch * Math.cos(yawRad);
+						computeOrbitCameraPosition(
+								this.pivotX,
+								this.pivotY,
+								this.pivotZ,
+								latest.yawDeg(),
+								latest.pitchDeg(),
+								this.orbitDistance,
+								this.orbitLockedScratch);
+						camX = this.orbitLockedScratch[0];
+						camY = this.orbitLockedScratch[1];
+						camZ = this.orbitLockedScratch[2];
 					}
 					this.latestPose.set(new CameraPose(
 							latest.yawDeg(),
@@ -441,13 +445,17 @@ public final class PoseSampler {
 		double camY = this.posY;
 		double camZ = this.posZ;
 		if (this.orbitActive && this.orbitDistance > MIN_ORBIT_DISTANCE) {
-			double yawRad = Math.toRadians(yawDeg);
-			double pitchRad = Math.toRadians(pitchDeg);
-			double cosPitch = Math.cos(pitchRad);
-			double d = this.orbitDistance;
-			camX = this.pivotX + d * cosPitch * Math.sin(yawRad);
-			camY = this.pivotY + d * Math.sin(pitchRad);
-			camZ = this.pivotZ - d * cosPitch * Math.cos(yawRad);
+			computeOrbitCameraPosition(
+					this.pivotX,
+					this.pivotY,
+					this.pivotZ,
+					yawDeg,
+					pitchDeg,
+					this.orbitDistance,
+					this.orbitLockedScratch);
+			camX = this.orbitLockedScratch[0];
+			camY = this.orbitLockedScratch[1];
+			camZ = this.orbitLockedScratch[2];
 		}
 		return new CameraPose(
 				yawDeg,
