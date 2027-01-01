@@ -77,8 +77,8 @@ public final class ReprojectionController {
 	private volatile boolean swapchainTakenOver;
 	private volatile long lastWorldCaptureNanos;
 	private volatile boolean lastInterpolationSetting = true;
-	private volatile int lastHorizontalOverscanPercent;
-	private volatile int lastVerticalOverscanPercent;
+	private volatile int lastHorizontalOverscanPercent = SiliceneConfig.DEFAULT_OVERSCAN_PERCENT;
+	private volatile int lastVerticalOverscanPercent = SiliceneConfig.DEFAULT_OVERSCAN_PERCENT;
 	private volatile OverscanController.Layout activeOverscanLayout = OverscanController.Layout.identity(0, 0);
 
 	public ReprojectionController(ReprojectionLifecycleManager lifecycle, PoseSampler poseSampler) {

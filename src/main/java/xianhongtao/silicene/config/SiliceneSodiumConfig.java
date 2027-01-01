@@ -1,6 +1,7 @@
 package xianhongtao.silicene.config;
 
 import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
+import net.caffeinemc.mods.sodium.api.config.ConfigState;
 import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
 import net.caffeinemc.mods.sodium.api.config.option.ControlValueFormatter;
 import net.caffeinemc.mods.sodium.api.config.structure.ConfigBuilder;
@@ -37,6 +38,19 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 	private static final ControlValueFormatter PREDICTION_FORMATTER = value -> value <= 0
 			? Component.translatable("silicene.option.prediction.off")
 			: Component.translatable("silicene.option.prediction.percent", value);
+
+	private static boolean isVsyncEnabled(ConfigState state) {
+		try {
+			return state.readBooleanOption(SODIUM_VSYNC_ID);
+		} catch (IllegalArgumentException ignored) {
+			// Mods such as Sodium Extra / Reese's Sodium Options may replace sodium:general.vsync
+			// with a non-boolean option or omit it; fall back to live vanilla Options.enableVsync().
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null
+					&& mc.options != null
+					&& Boolean.TRUE.equals(mc.options.enableVsync().get());
+		}
+	}
 
 	private static Component buildOutputFpsTooltip(int value) {
 		Minecraft mc = Minecraft.getInstance();
@@ -91,10 +105,12 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 										.setEnabledProvider(
 												state -> state.readBooleanOption(ENABLED_ID)
 														&& state.readBooleanOption(REPROJECTION_INTERPOLATION_ID)
-														&& !state.readBooleanOption(SODIUM_VSYNC_ID),
+														&& !isVsyncEnabled(state),
 												ENABLED_ID,
 												REPROJECTION_INTERPOLATION_ID,
-												SODIUM_VSYNC_ID)
+												SODIUM_VSYNC_ID,
+												ConfigState.UPDATE_ON_APPLY,
+												ConfigState.UPDATE_ON_REBUILD)
 										.setStorageHandler(saveHandler)
 										.setBinding(config::setOutputFpsLimit, config::getOutputFpsLimit))
 								.addOption(builder.createIntegerOption(HORIZONTAL_OVERSCAN_ID)
@@ -106,7 +122,7 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 												SiliceneConfig.MAX_OVERSCAN_PERCENT,
 												1)
 										.setValueFormatter(OVERSCAN_FORMATTER)
-										.setDefaultValue(0)
+										.setDefaultValue(SiliceneConfig.DEFAULT_OVERSCAN_PERCENT)
 										.setEnabledProvider(state -> state.readBooleanOption(ENABLED_ID), ENABLED_ID)
 										.setStorageHandler(saveHandler)
 										.setBinding(
@@ -120,7 +136,7 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 												SiliceneConfig.MAX_OVERSCAN_PERCENT,
 												1)
 										.setValueFormatter(OVERSCAN_FORMATTER)
-										.setDefaultValue(0)
+										.setDefaultValue(SiliceneConfig.DEFAULT_OVERSCAN_PERCENT)
 										.setEnabledProvider(state -> state.readBooleanOption(ENABLED_ID), ENABLED_ID)
 										.setStorageHandler(saveHandler)
 										.setBinding(

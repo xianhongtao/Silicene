@@ -20,6 +20,7 @@ import java.util.function.Consumer;
 public final class SiliceneConfig {
 	public static final int MIN_OVERSCAN_PERCENT = 0;
 	public static final int MAX_OVERSCAN_PERCENT = 40;
+	public static final int DEFAULT_OVERSCAN_PERCENT = 15;
 	public static final int MIN_PREDICTION_PERCENT = 0;
 	public static final int MAX_PREDICTION_PERCENT = 150;
 	public static final int PREDICTION_STEP = 5;
@@ -178,10 +179,10 @@ public final class SiliceneConfig {
 		boolean reprojectionInterpolation = true;
 
 		@SerializedName("horizontalOverscanPercent")
-		int horizontalOverscanPercent = 0;
+		int horizontalOverscanPercent = DEFAULT_OVERSCAN_PERCENT;
 
 		@SerializedName("verticalOverscanPercent")
-		int verticalOverscanPercent = 0;
+		int verticalOverscanPercent = DEFAULT_OVERSCAN_PERCENT;
 
 		@SerializedName("predictionStrengthPercent")
 		int predictionStrengthPercent = DEFAULT_PREDICTION_PERCENT;
