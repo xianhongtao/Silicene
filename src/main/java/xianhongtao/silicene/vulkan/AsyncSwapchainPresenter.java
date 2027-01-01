@@ -1,13 +1,10 @@
 package xianhongtao.silicene.vulkan;
 
-import com.mojang.renderpearl.api.device.GpuSurface;
 import com.mojang.renderpearl.backend.vulkan.D3D12GpuSurface;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
-import com.mojang.renderpearl.util.dx.d3d12.D3D12CommandAllocator;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12CommandQueue;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12Fence;
-import com.mojang.renderpearl.util.dx.d3d12.D3D12GraphicsCommandList;
 import com.mojang.renderpearl.util.dx.d3d12.D3D12Resource;
 import com.mojang.renderpearl.util.dx.dxgi.DXGISwapchain3;
 import it.unimi.dsi.fastutil.longs.LongList;
@@ -42,7 +39,7 @@ import java.util.List;
 public final class AsyncSwapchainPresenter {
 	private static final long ACQUIRE_TIMEOUT_NANOS = 100_000_000L;
 
-	private volatile long lastDxgiDoneFenceValue;
+	private final DxgiPresentChannel dxgiChannel = new DxgiPresentChannel();
 
 	public AsyncSwapchainPresenter() {}
 
@@ -125,18 +122,11 @@ public final class AsyncSwapchainPresenter {
 	}
 
 	public void resetDxgiFenceState() {
-		this.lastDxgiDoneFenceValue = 0L;
+		this.dxgiChannel.reset();
 	}
 
 	public void drainPendingDxgi(D3D12GpuSurface dxgiSurface) {
-		long pending = this.lastDxgiDoneFenceValue;
-		if (dxgiSurface != null && pending > 0L) {
-			D3D12Fence d3dFence = ((D3D12GpuSurfaceAccessor) dxgiSurface).silicene$getFence();
-			if (d3dFence != null) {
-				d3dFence.waitValue(pending);
-			}
-			this.lastDxgiDoneFenceValue = 0L;
-		}
+		this.dxgiChannel.drainPending(dxgiSurface);
 	}
 
 	public Outcome renderAndPresentDxgi(FrameContext ctx, D3D12GpuSurface dxgiSurf) {
@@ -172,10 +162,7 @@ public final class AsyncSwapchainPresenter {
 			try (FrameSlotRing.ActiveFrame frame =
 					ctx.frameSlots().acquireNext(dev, ctx.mailbox(), ctx.queue(), "vkWaitForFences(dxgi)")) {
 				long tVk = System.nanoTime();
-				long prevD3dDone = this.lastDxgiDoneFenceValue;
-				if (prevD3dDone > 0L) {
-					d3dFence.waitValue(prevD3dDone);
-				}
+				this.dxgiChannel.waitPreviousPresent(d3dFence);
 				long t1 = System.nanoTime();
 
 				int backBufIdx = swapchain.currentBackBufferIndex();
@@ -228,8 +215,7 @@ public final class AsyncSwapchainPresenter {
 						frame.commandBuffer(), stack, ctx.queue().queueFamilyIndex());
 				VK10.vkEndCommandBuffer(frame.commandBuffer());
 
-				long vkSignalVal = acc.silicene$getFenceValue() + 1L;
-				acc.silicene$setFenceValue(vkSignalVal);
+				long vkSignalVal = this.dxgiChannel.nextMonotonicFenceValue(acc);
 
 				VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
 						.sType$Default()
@@ -246,36 +232,12 @@ public final class AsyncSwapchainPresenter {
 				ctx.queue().submit(submitInfo, frame.frameFence(), "vkQueueSubmit(dxgi)");
 				frame.markSubmitted();
 
-				int waitHr = d3dQueue.wait(d3dFence, vkSignalVal);
-				if (waitHr < 0) {
-					throw new IllegalStateException(
-							"D3D12CommandQueue.wait failed: HRESULT=0x" + Integer.toHexString(waitHr));
-				}
-
-				if (acc.silicene$isBlitModeActive()) {
-					List<D3D12CommandAllocator> allocators = acc.silicene$getAllocators();
-					D3D12GraphicsCommandList cmdList = acc.silicene$getCommandList();
-					if (allocators != null && backBufIdx < allocators.size() && cmdList != null) {
-						D3D12CommandAllocator allocator = allocators.get(backBufIdx);
-						allocator.reset();
-						cmdList.reset(allocator);
-						cmdList.copyResource(swapImages.get(backBufIdx), blitTargets.get(importedIdx));
-						cmdList.end();
-						d3dQueue.executeCommandList(cmdList);
-					}
-				}
-
-				long d3dDoneVal = acc.silicene$getFenceValue() + 1L;
-				acc.silicene$setFenceValue(d3dDoneVal);
-				int sigHr = d3dQueue.signal(d3dFence, d3dDoneVal);
-				if (sigHr < 0) {
-					throw new IllegalStateException(
-							"D3D12CommandQueue.signal failed: HRESULT=0x" + Integer.toHexString(sigHr));
-				}
-				this.lastDxgiDoneFenceValue = d3dDoneVal;
+				this.dxgiChannel.waitVulkanSignal(d3dQueue, d3dFence, vkSignalVal);
+				this.dxgiChannel.executeBlitIfActive(acc, swapImages, blitTargets, d3dQueue, backBufIdx, importedIdx);
+				this.dxgiChannel.signalPresentDone(acc, d3dQueue, d3dFence);
 				long t4 = System.nanoTime();
 
-				int presentHr = presentDxgiSwapchain(swapchain, acc.silicene$getMode());
+				int presentHr = this.dxgiChannel.present(swapchain, acc.silicene$getMode());
 				long t5 = System.nanoTime();
 
 				ctx.telemetry().recordTimings(tVk - t0, t1 - tVk, 0L, t4 - t3, t5 - t4);
@@ -482,16 +444,6 @@ public final class AsyncSwapchainPresenter {
 		}
 		CameraPose presentPose = ctx.poseSampler().samplePresentPose();
 		return presentPose != null ? presentPose : renderPose;
-	}
-
-	private static int presentDxgiSwapchain(DXGISwapchain3 swapchain, GpuSurface.PresentMode mode) {
-		if (mode == GpuSurface.PresentMode.IMMEDIATE) {
-			return swapchain.present(0, 512);
-		}
-		if (mode == GpuSurface.PresentMode.MAILBOX) {
-			return swapchain.present(1, 4);
-		}
-		return swapchain.present(1, 0);
 	}
 
 	private static void recordCopyToSwapImage(

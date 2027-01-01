@@ -9,6 +9,8 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkMemoryBarrier;
 
+import java.util.List;
+
 /**
  * Wraps an owned or externally managed Vulkan 2D color image and tracks its current layout,
  * pipeline stage, and access masks so callers declare intent via {@link Usage} instead of
@@ -251,10 +253,51 @@ public final class TrackedVkImage {
 		this.lastWasWrite = false;
 	}
 
+	/**
+	 * Records a single batched {@code UNDEFINED -> GENERAL} pipeline barrier for multiple newly
+	 * allocated images and updates their tracked state.
+	 */
+	public static void transitionBatchToGeneral(
+			VkCommandBuffer cmdBuf,
+			MemoryStack stack,
+			List<TrackedVkImage> images,
+			int dstStageMask,
+			int dstAccessMask) {
+		if (images == null || images.isEmpty()) {
+			return;
+		}
+		VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(images.size(), stack);
+		for (int i = 0; i < images.size(); i++) {
+			TrackedVkImage img = images.get(i);
+			VkImageMemoryBarrier b = barriers.get(i)
+					.sType$Default()
+					.oldLayout(img.currentLayout)
+					.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+					.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+					.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+					.image(img.image)
+					.srcAccessMask(0)
+					.dstAccessMask(dstAccessMask);
+			b.subresourceRange()
+					.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+					.baseMipLevel(0)
+					.levelCount(1)
+					.baseArrayLayer(0)
+					.layerCount(1);
+			img.assumeState(VK10.VK_IMAGE_LAYOUT_GENERAL, dstStageMask, dstAccessMask, false);
+		}
+		VK10.vkCmdPipelineBarrier(
+				cmdBuf, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dstStageMask, 0, null, null, barriers);
+	}
+
 	public void destroy(VulkanDevice device) {
 		if (this.owned && device != null) {
 			VkComputeHelper.destroyImage(device, this.image, this.allocation, this.imageView);
 		}
+		clearHandlesOnly();
+	}
+
+	public void clearHandlesOnly() {
 		this.image = 0L;
 		this.allocation = 0L;
 		this.imageView = 0L;

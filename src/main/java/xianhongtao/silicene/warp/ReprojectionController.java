@@ -555,16 +555,28 @@ public final class ReprojectionController {
 		this.capturedWorldLayout = OverscanController.Layout.identity(0, 0);
 
 		VulkanDevice device = RenderPearlBridge.getVulkanDevice().orElse(null);
-		this.asyncThread.stopAndDestroy(device);
-		if (device != null) {
-			VK10.vkDeviceWaitIdle(device.vkDevice());
-		}
-		this.mailboxPool.destroy(device, this.mailbox);
-		this.mailbox.resetAll();
-		this.handMaskPipeline.destroy(device);
-		this.syncPipeline.destroy(device);
-		if (RenderSystem.isOnRenderThread()) {
-			this.targets.destroy(device);
+		boolean safeToDestroy = this.asyncThread.stopAndDestroy(device);
+		if (safeToDestroy) {
+			if (device != null) {
+				VK10.vkDeviceWaitIdle(device.vkDevice());
+			}
+			this.mailboxPool.destroy(device, this.mailbox);
+			this.mailbox.resetAll();
+			this.handMaskPipeline.destroy(device);
+			this.syncPipeline.destroy(device);
+			if (RenderSystem.isOnRenderThread()) {
+				this.targets.destroy(device);
+			}
+		} else {
+			Silicene.LOGGER.error(
+					"Skipping controller Vulkan resource destruction after incomplete async drain to avoid GPU use-after-free.");
+			this.mailboxPool.clearHandlesOnly(this.mailbox);
+			this.mailbox.resetAll();
+			this.handMaskPipeline.clearHandlesOnly();
+			this.syncPipeline.clearHandlesOnly();
+			if (RenderSystem.isOnRenderThread()) {
+				this.targets.clearHandlesOnly();
+			}
 		}
 		this.cameraTracker.resetState();
 	}
@@ -608,15 +620,23 @@ public final class ReprojectionController {
 					layout.outputHeight());
 			this.syncPipeline.init(device);
 			this.handMaskPipeline.init(device);
-			if (wantAsync) {
-				this.mailboxPool.ensureSize(
-						device,
-						vkEncoder,
-						this.mailbox,
-						layout.worldWidth(),
-						layout.worldHeight(),
-						layout.outputWidth(),
-						layout.outputHeight());
+			if (wantAsync
+					&& this.mailboxPool.needsResize(
+							layout.worldWidth(), layout.worldHeight(), layout.outputWidth(), layout.outputHeight())) {
+				boolean resized = this.asyncThread.runWhenDrained(
+						() -> this.mailboxPool.ensureSize(
+								device,
+								vkEncoder,
+								this.mailbox,
+								layout.worldWidth(),
+								layout.worldHeight(),
+								layout.outputWidth(),
+								layout.outputHeight()),
+						null,
+						"mailboxPool.ensureSize");
+				if (!resized) {
+					return false;
+				}
 			}
 			return true;
 		} catch (Throwable t) {

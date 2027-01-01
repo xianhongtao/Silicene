@@ -380,6 +380,18 @@ public final class AsyncReprojectionThread {
 		pauseAndDrainInternal();
 	}
 
+	/**
+	 * Runs {@code safeMutation} only after confirming the async consumer thread and all in-flight
+	 * GPU fences are drained; otherwise runs {@code onIncompleteDrain} to avoid GPU use-after-free.
+	 */
+	public synchronized boolean runWhenDrained(Runnable safeMutation, Runnable onIncompleteDrain, String context) {
+		return this.lifecycleGate.runWhenDrained(
+				() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
+				safeMutation,
+				onIncompleteDrain,
+				context);
+	}
+
 	private boolean pauseAndDrainInternal() {
 		this.paused = true;
 		Thread t = this.thread;
@@ -417,7 +429,7 @@ public final class AsyncReprojectionThread {
 		return !thread.isAlive();
 	}
 
-	public synchronized void stopAndDestroy(VulkanDevice dev) {
+	public synchronized boolean stopAndDestroy(VulkanDevice dev) {
 		this.paused = true;
 		this.running = false;
 		Thread t = this.thread;
@@ -425,7 +437,7 @@ public final class AsyncReprojectionThread {
 		this.thread = null;
 
 		VulkanDevice vkDev = dev != null ? dev : this.device;
-		this.lifecycleGate.runWhenDrained(
+		boolean drained = this.lifecycleGate.runWhenDrained(
 				() -> {
 					boolean gpuDrained = false;
 					if (threadStopped) {
@@ -463,6 +475,7 @@ public final class AsyncReprojectionThread {
 		this.dxgiSurface = null;
 		this.presenter.resetDxgiFenceState();
 		this.timelineSemaphore = 0L;
+		return drained;
 	}
 
 	private interface WinMm extends StdCallLibrary {

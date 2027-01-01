@@ -39,16 +39,12 @@ public final class FrameMailbox {
 		public volatile boolean hasDepth;
 
 		public volatile long worldImage;
-		public volatile long worldAllocation;
 		public volatile long worldImageView;
 		public volatile long hudImage;
-		public volatile long hudAllocation;
 		public volatile long hudImageView;
 		public volatile long handMaskImage;
-		public volatile long handMaskAllocation;
 		public volatile long handMaskImageView;
 		public volatile long worldDepthImage;
-		public volatile long worldDepthAllocation;
 		public volatile long worldDepthImageView;
 
 		public Slot(int index) {

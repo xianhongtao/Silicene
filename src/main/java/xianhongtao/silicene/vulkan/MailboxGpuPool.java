@@ -6,8 +6,10 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkImageCopy;
-import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import xianhongtao.silicene.warp.FrameMailbox;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public final class MailboxGpuPool {
 	public static final int ASYNC_OUTPUT_COUNT = 1;
@@ -18,6 +20,10 @@ public final class MailboxGpuPool {
 	private int outputHeight;
 
 	private final TrackedVkImage[] asyncOutputs = new TrackedVkImage[ASYNC_OUTPUT_COUNT];
+	private final TrackedVkImage[] slotWorlds = new TrackedVkImage[FrameMailbox.SLOT_COUNT];
+	private final TrackedVkImage[] slotHuds = new TrackedVkImage[FrameMailbox.SLOT_COUNT];
+	private final TrackedVkImage[] slotHandMasks = new TrackedVkImage[FrameMailbox.SLOT_COUNT];
+	private final TrackedVkImage[] slotWorldDepths = new TrackedVkImage[FrameMailbox.SLOT_COUNT];
 
 	public int worldWidth() {
 		return this.worldWidth;
@@ -54,6 +60,14 @@ public final class MailboxGpuPool {
 		return first != null && first.image() != 0L && first.imageView() != 0L;
 	}
 
+	public boolean needsResize(int worldWidth, int worldHeight, int outputWidth, int outputHeight) {
+		return !isInitialized()
+				|| this.worldWidth != worldWidth
+				|| this.worldHeight != worldHeight
+				|| this.outputWidth != outputWidth
+				|| this.outputHeight != outputHeight;
+	}
+
 	public void ensureSize(
 			VulkanDevice device,
 			VulkanCommandEncoder encoder,
@@ -65,11 +79,7 @@ public final class MailboxGpuPool {
 		if (worldWidth <= 0 || worldHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
 			return;
 		}
-		if (isInitialized()
-				&& this.worldWidth == worldWidth
-				&& this.worldHeight == worldHeight
-				&& this.outputWidth == outputWidth
-				&& this.outputHeight == outputHeight) {
+		if (!needsResize(worldWidth, worldHeight, outputWidth, outputHeight)) {
 			return;
 		}
 		destroy(device, mailbox);
@@ -85,9 +95,7 @@ public final class MailboxGpuPool {
 		int[] sharedFamilies = (computeFamily != graphicsFamily) ? new int[] {graphicsFamily, computeFamily} : null;
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkImageMemoryBarrier.Buffer barriers =
-					VkImageMemoryBarrier.calloc(FrameMailbox.SLOT_COUNT * 4 + ASYNC_OUTPUT_COUNT, stack);
-			int barrierIdx = 0;
+			List<TrackedVkImage> created = new ArrayList<>(FrameMailbox.SLOT_COUNT * 4 + ASYNC_OUTPUT_COUNT);
 
 			int mailboxAccess = VK10.VK_ACCESS_SHADER_READ_BIT
 					| VK10.VK_ACCESS_SHADER_WRITE_BIT
@@ -108,19 +116,14 @@ public final class MailboxGpuPool {
 						sharedFamilies,
 						"async_output_" + i);
 				this.asyncOutputs[i] = out;
-				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), out.image(), mailboxAccess);
-				out.assumeState(
-						VK10.VK_IMAGE_LAYOUT_GENERAL,
-						VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
-						mailboxAccess,
-						false);
+				created.add(out);
 			}
 
 			// Mailbox textures are written on graphicsFamily and sampled on computeFamily;
 			// use VK_SHARING_MODE_CONCURRENT when the families differ to avoid cross-family UB.
 			for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {
 				FrameMailbox.Slot slot = mailbox.getSlot(i);
-				long[] world = VkComputeHelper.createImage2D(
+				TrackedVkImage world = TrackedVkImage.createOwned(
 						device,
 						stack,
 						worldWidth,
@@ -129,12 +132,12 @@ public final class MailboxGpuPool {
 						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"mailbox_world_" + i);
-				slot.worldImage = world[0];
-				slot.worldAllocation = world[1];
-				slot.worldImageView = world[2];
-				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldImage, mailboxAccess);
+				this.slotWorlds[i] = world;
+				slot.worldImage = world.image();
+				slot.worldImageView = world.imageView();
+				created.add(world);
 
-				long[] hud = VkComputeHelper.createImage2D(
+				TrackedVkImage hud = TrackedVkImage.createOwned(
 						device,
 						stack,
 						outputWidth,
@@ -143,12 +146,12 @@ public final class MailboxGpuPool {
 						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"mailbox_hud_" + i);
-				slot.hudImage = hud[0];
-				slot.hudAllocation = hud[1];
-				slot.hudImageView = hud[2];
-				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.hudImage, mailboxAccess);
+				this.slotHuds[i] = hud;
+				slot.hudImage = hud.image();
+				slot.hudImageView = hud.imageView();
+				created.add(hud);
 
-				long[] mask = VkComputeHelper.createImage2D(
+				TrackedVkImage mask = TrackedVkImage.createOwned(
 						device,
 						stack,
 						worldWidth,
@@ -157,12 +160,12 @@ public final class MailboxGpuPool {
 						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"mailbox_mask_" + i);
-				slot.handMaskImage = mask[0];
-				slot.handMaskAllocation = mask[1];
-				slot.handMaskImageView = mask[2];
-				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.handMaskImage, mailboxAccess);
+				this.slotHandMasks[i] = mask;
+				slot.handMaskImage = mask.image();
+				slot.handMaskImageView = mask.imageView();
+				created.add(mask);
 
-				long[] depth = VkComputeHelper.createImage2D(
+				TrackedVkImage depth = TrackedVkImage.createOwned(
 						device,
 						stack,
 						worldWidth,
@@ -171,21 +174,19 @@ public final class MailboxGpuPool {
 						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"mailbox_depth_" + i);
-				slot.worldDepthImage = depth[0];
-				slot.worldDepthAllocation = depth[1];
-				slot.worldDepthImageView = depth[2];
-				VkComputeHelper.fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldDepthImage, mailboxAccess);
+				this.slotWorldDepths[i] = depth;
+				slot.worldDepthImage = depth.image();
+				slot.worldDepthImageView = depth.imageView();
+				created.add(depth);
 			}
 
 			VkCommandBuffer cmdBuf = encoder.allocateAndBeginTransientCommandBuffer();
-			VK10.vkCmdPipelineBarrier(
+			TrackedVkImage.transitionBatchToGeneral(
 					cmdBuf,
-					VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+					stack,
+					created,
 					VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
-					0,
-					null,
-					null,
-					barriers);
+					mailboxAccess);
 			VK10.vkEndCommandBuffer(cmdBuf);
 			encoder.execute(cmdBuf);
 		}
@@ -274,31 +275,60 @@ public final class MailboxGpuPool {
 		}
 
 		for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {
-			FrameMailbox.Slot slot = mailbox.getSlot(i);
-			if (device != null) {
-				VkComputeHelper.destroyImage(device, slot.worldImage, slot.worldAllocation, slot.worldImageView);
-				VkComputeHelper.destroyImage(device, slot.hudImage, slot.hudAllocation, slot.hudImageView);
-				VkComputeHelper.destroyImage(
-						device, slot.handMaskImage, slot.handMaskAllocation, slot.handMaskImageView);
-				VkComputeHelper.destroyImage(
-						device, slot.worldDepthImage, slot.worldDepthAllocation, slot.worldDepthImageView);
-			}
-			slot.worldImage = 0L;
-			slot.worldAllocation = 0L;
-			slot.worldImageView = 0L;
-			slot.hudImage = 0L;
-			slot.hudAllocation = 0L;
-			slot.hudImageView = 0L;
-			slot.handMaskImage = 0L;
-			slot.handMaskAllocation = 0L;
-			slot.handMaskImageView = 0L;
-			slot.worldDepthImage = 0L;
-			slot.worldDepthAllocation = 0L;
-			slot.worldDepthImageView = 0L;
+			destroySlotImage(this.slotWorlds, i, device);
+			destroySlotImage(this.slotHuds, i, device);
+			destroySlotImage(this.slotHandMasks, i, device);
+			destroySlotImage(this.slotWorldDepths, i, device);
+			clearSlotHandles(mailbox.getSlot(i));
 		}
 		this.worldWidth = 0;
 		this.worldHeight = 0;
 		this.outputWidth = 0;
 		this.outputHeight = 0;
+	}
+
+	public void clearHandlesOnly(FrameMailbox mailbox) {
+		for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
+			if (this.asyncOutputs[i] != null) {
+				this.asyncOutputs[i].clearHandlesOnly();
+				this.asyncOutputs[i] = null;
+			}
+		}
+		for (int i = 0; i < FrameMailbox.SLOT_COUNT; i++) {
+			clearSlotImage(this.slotWorlds, i);
+			clearSlotImage(this.slotHuds, i);
+			clearSlotImage(this.slotHandMasks, i);
+			clearSlotImage(this.slotWorldDepths, i);
+			clearSlotHandles(mailbox.getSlot(i));
+		}
+		this.worldWidth = 0;
+		this.worldHeight = 0;
+		this.outputWidth = 0;
+		this.outputHeight = 0;
+	}
+
+	private static void destroySlotImage(TrackedVkImage[] images, int index, VulkanDevice device) {
+		if (images[index] != null) {
+			images[index].destroy(device);
+			images[index] = null;
+		}
+	}
+
+	private static void clearSlotImage(TrackedVkImage[] images, int index) {
+		if (images[index] != null) {
+			images[index].clearHandlesOnly();
+			images[index] = null;
+		}
+	}
+
+	private static void clearSlotHandles(FrameMailbox.Slot slot) {
+		slot.worldImage = 0L;
+		slot.worldImageView = 0L;
+		slot.hudImage = 0L;
+		slot.hudImageView = 0L;
+		slot.handMaskImage = 0L;
+		slot.handMaskImageView = 0L;
+		slot.worldDepthImage = 0L;
+		slot.worldDepthImageView = 0L;
 	}
 }

@@ -20,7 +20,6 @@ import org.lwjgl.vulkan.VkDescriptorPoolSize;
 import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkImageCopy;
-import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 import xianhongtao.silicene.camera.CameraEffects;
 import xianhongtao.silicene.camera.CameraPose;
@@ -29,6 +28,7 @@ import xianhongtao.silicene.warp.OverscanController;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
+import java.util.List;
 
 /**
  * Full-compute 6DoF reprojection and three-stage inpainting pipeline:
@@ -109,24 +109,12 @@ public final class Reprojection6DofPipeline {
 	private long histTargetDepthAllocation;
 	private long depthSsboSizeBytes;
 
-	private long cleanWorldImage;
-	private long cleanWorldAllocation;
-	private long cleanWorldView;
-	private long jfaSeedAImage;
-	private long jfaSeedAAllocation;
-	private long jfaSeedAView;
-	private long jfaSeedBImage;
-	private long jfaSeedBAllocation;
-	private long jfaSeedBView;
-	private long jfaBarrierImage;
-	private long jfaBarrierAllocation;
-	private long jfaBarrierView;
-	private long temporalStateAImage;
-	private long temporalStateAAllocation;
-	private long temporalStateAView;
-	private long temporalStateBImage;
-	private long temporalStateBAllocation;
-	private long temporalStateBView;
+	private TrackedVkImage cleanWorld;
+	private TrackedVkImage jfaSeedA;
+	private TrackedVkImage jfaSeedB;
+	private TrackedVkImage jfaBarrier;
+	private TrackedVkImage temporalStateA;
+	private TrackedVkImage temporalStateB;
 
 	// Temporal fade tracking (owned exclusively by async consumer thread)
 	private boolean hasTemporalHistory;
@@ -309,53 +297,39 @@ public final class Reprojection6DofPipeline {
 			this.depthSsboSizeBytes = sizeBytes;
 
 			int imgUsage = VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT;
-			long[] cw = VkComputeHelper.createImage2D(
-					device, stack, outputWidth, outputHeight, VK10.VK_FORMAT_R8G8B8A8_UNORM, imgUsage, "cleanWorld");
-			this.cleanWorldImage = cw[0];
-			this.cleanWorldAllocation = cw[1];
-			this.cleanWorldView = cw[2];
-
-			long[] ja = VkComputeHelper.createImage2D(
-					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedA");
-			this.jfaSeedAImage = ja[0];
-			this.jfaSeedAAllocation = ja[1];
-			this.jfaSeedAView = ja[2];
-
-			long[] jb = VkComputeHelper.createImage2D(
-					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, "jfaSeedB");
-			this.jfaSeedBImage = jb[0];
-			this.jfaSeedBAllocation = jb[1];
-			this.jfaSeedBView = jb[2];
-
-			long[] bar = VkComputeHelper.createImage2D(
-					device, stack, halfW, halfH, VK10.VK_FORMAT_R32_SFLOAT, imgUsage, "jfaBarrier");
-			this.jfaBarrierImage = bar[0];
-			this.jfaBarrierAllocation = bar[1];
-			this.jfaBarrierView = bar[2];
-
-			long[] tA = VkComputeHelper.createImage2D(
+			this.cleanWorld = TrackedVkImage.createOwned(
 					device,
 					stack,
 					outputWidth,
 					outputHeight,
 					VK10.VK_FORMAT_R8G8B8A8_UNORM,
 					imgUsage,
+					null,
+					"cleanWorld");
+			this.jfaSeedA = TrackedVkImage.createOwned(
+					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, null, "jfaSeedA");
+			this.jfaSeedB = TrackedVkImage.createOwned(
+					device, stack, halfW, halfH, VK10.VK_FORMAT_R32G32_UINT, imgUsage, null, "jfaSeedB");
+			this.jfaBarrier = TrackedVkImage.createOwned(
+					device, stack, halfW, halfH, VK10.VK_FORMAT_R32_SFLOAT, imgUsage, null, "jfaBarrier");
+			this.temporalStateA = TrackedVkImage.createOwned(
+					device,
+					stack,
+					outputWidth,
+					outputHeight,
+					VK10.VK_FORMAT_R8G8B8A8_UNORM,
+					imgUsage,
+					null,
 					"temporalStateA");
-			this.temporalStateAImage = tA[0];
-			this.temporalStateAAllocation = tA[1];
-			this.temporalStateAView = tA[2];
-
-			long[] tB = VkComputeHelper.createImage2D(
+			this.temporalStateB = TrackedVkImage.createOwned(
 					device,
 					stack,
 					outputWidth,
 					outputHeight,
 					VK10.VK_FORMAT_R8G8B8A8_UNORM,
 					imgUsage,
+					null,
 					"temporalStateB");
-			this.temporalStateBImage = tB[0];
-			this.temporalStateBAllocation = tB[1];
-			this.temporalStateBView = tB[2];
 
 			this.allocatedOutputWidth = outputWidth;
 			this.allocatedOutputHeight = outputHeight;
@@ -506,8 +480,8 @@ public final class Reprojection6DofPipeline {
 		this.lastWorldSequence = currentSlot.sequence;
 		this.lastContinuityEpoch = currentSlot.continuityEpoch;
 
-		long prevTemporalView = this.temporalWriteB ? this.temporalStateAView : this.temporalStateBView;
-		long currTemporalView = this.temporalWriteB ? this.temporalStateBView : this.temporalStateAView;
+		long prevTemporalView = this.temporalWriteB ? this.temporalStateA.imageView() : this.temporalStateB.imageView();
+		long currTemporalView = this.temporalWriteB ? this.temporalStateB.imageView() : this.temporalStateA.imageView();
 		this.temporalWriteB = !this.temporalWriteB;
 		this.hasTemporalHistory = true;
 
@@ -522,19 +496,19 @@ public final class Reprojection6DofPipeline {
 		int histH = hasHistory ? historySlot.worldHeight : worldHeight;
 
 		ByteBuffer uboBuf = MemoryUtil.memByteBuffer(this.uboMappedAddress, UBO_SIZE);
-		this.srcViewProjScratch.get(0, uboBuf);
-		this.srcInvViewProjScratch.get(64, uboBuf);
-		this.dstViewProjScratch.get(128, uboBuf);
-		this.dstInvViewProjScratch.get(192, uboBuf);
-		this.histViewProjScratch.get(256, uboBuf);
-		this.histInvViewProjScratch.get(320, uboBuf);
-		uboBuf.putFloat(384, this.deltaPosScratch.x);
-		uboBuf.putFloat(388, this.deltaPosScratch.y);
-		uboBuf.putFloat(392, this.deltaPosScratch.z);
+		VkComputeHelper.writeSanitizedMatrix(this.srcViewProjScratch, 0, uboBuf);
+		VkComputeHelper.writeSanitizedMatrix(this.srcInvViewProjScratch, 64, uboBuf);
+		VkComputeHelper.writeSanitizedMatrix(this.dstViewProjScratch, 128, uboBuf);
+		VkComputeHelper.writeSanitizedMatrix(this.dstInvViewProjScratch, 192, uboBuf);
+		VkComputeHelper.writeSanitizedMatrix(this.histViewProjScratch, 256, uboBuf);
+		VkComputeHelper.writeSanitizedMatrix(this.histInvViewProjScratch, 320, uboBuf);
+		uboBuf.putFloat(384, VkComputeHelper.sanitizeFinite(this.deltaPosScratch.x, 0.0f));
+		uboBuf.putFloat(388, VkComputeHelper.sanitizeFinite(this.deltaPosScratch.y, 0.0f));
+		uboBuf.putFloat(392, VkComputeHelper.sanitizeFinite(this.deltaPosScratch.z, 0.0f));
 		uboBuf.putFloat(396, 0.0f);
-		uboBuf.putFloat(400, this.histDeltaPosScratch.x);
-		uboBuf.putFloat(404, this.histDeltaPosScratch.y);
-		uboBuf.putFloat(408, this.histDeltaPosScratch.z);
+		uboBuf.putFloat(400, VkComputeHelper.sanitizeFinite(this.histDeltaPosScratch.x, 0.0f));
+		uboBuf.putFloat(404, VkComputeHelper.sanitizeFinite(this.histDeltaPosScratch.y, 0.0f));
+		uboBuf.putFloat(408, VkComputeHelper.sanitizeFinite(this.histDeltaPosScratch.z, 0.0f));
 		uboBuf.putFloat(412, 0.0f);
 		uboBuf.putInt(416, worldWidth);
 		uboBuf.putInt(420, worldHeight);
@@ -544,15 +518,15 @@ public final class Reprojection6DofPipeline {
 		uboBuf.putInt(436, currentSlot.cropOffsetY);
 		uboBuf.putInt(440, flags);
 		uboBuf.putInt(444, 0);
-		uboBuf.putFloat(448, currentSlot.overscanScaleX);
-		uboBuf.putFloat(452, currentSlot.overscanScaleY);
+		uboBuf.putFloat(448, VkComputeHelper.sanitizeFinite(currentSlot.overscanScaleX, 1.0f));
+		uboBuf.putFloat(452, VkComputeHelper.sanitizeFinite(currentSlot.overscanScaleY, 1.0f));
 		uboBuf.putFloat(456, SKY_DEPTH_EPS);
 		uboBuf.putFloat(460, DEPTH_TOLERANCE);
 		uboBuf.putInt(464, histW);
 		uboBuf.putInt(468, histH);
 		uboBuf.putInt(472, this.allocatedHalfWidth);
 		uboBuf.putInt(476, this.allocatedHalfHeight);
-		uboBuf.putFloat(480, fadeStep);
+		uboBuf.putFloat(480, VkComputeHelper.sanitizeFinite(fadeStep, 1.0f));
 		uboBuf.putFloat(484, frameChanged ? 1.0f : 0.0f);
 		uboBuf.putFloat(488, epochReset ? 1.0f : 0.0f);
 		uboBuf.putFloat(492, 0.0f);
@@ -571,7 +545,7 @@ public final class Reprojection6DofPipeline {
 		float requiredReachPx = Math.max(handShiftPx, nearTransShiftPx) + 24.0f;
 		int maxJfaStep = selectMaxJfaStep(requiredReachPx);
 		int jfaRounds = Integer.numberOfTrailingZeros(maxJfaStep) + 1;
-		long finalJfaSeedView = (jfaRounds % 2 == 0) ? this.jfaSeedAView : this.jfaSeedBView;
+		long finalJfaSeedView = (jfaRounds % 2 == 0) ? this.jfaSeedA.imageView() : this.jfaSeedB.imageView();
 
 		long histColorView = hasHistory ? historySlot.worldImageView : currentSlot.worldImageView;
 		long histDepthView = hasHistory ? historySlot.worldDepthImageView : currentSlot.worldDepthImageView;
@@ -579,22 +553,18 @@ public final class Reprojection6DofPipeline {
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (this.transientImagesNeedInit) {
-				int rwAccess = VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT;
-				VkImageMemoryBarrier.Buffer initBarriers = VkImageMemoryBarrier.calloc(6, stack);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(0), this.cleanWorldImage, rwAccess);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(1), this.jfaSeedAImage, rwAccess);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(2), this.jfaSeedBImage, rwAccess);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(3), this.jfaBarrierImage, rwAccess);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(4), this.temporalStateAImage, rwAccess);
-				VkComputeHelper.fillGeneralBarrier(initBarriers.get(5), this.temporalStateBImage, rwAccess);
-				VK10.vkCmdPipelineBarrier(
+				TrackedVkImage.transitionBatchToGeneral(
 						cmdBuf,
-						VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+						stack,
+						List.of(
+								this.cleanWorld,
+								this.jfaSeedA,
+								this.jfaSeedB,
+								this.jfaBarrier,
+								this.temporalStateA,
+								this.temporalStateB),
 						VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						0,
-						null,
-						null,
-						initBarriers);
+						VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
 				this.transientImagesNeedInit = false;
 			}
 
@@ -619,18 +589,20 @@ public final class Reprojection6DofPipeline {
 			VkDescriptorImageInfo.Buffer hudInfo =
 					VkComputeHelper.imgInfo(stack, this.nearestSampler, currentSlot.hudImageView);
 
-			VkDescriptorImageInfo.Buffer cleanWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.cleanWorldView);
+			VkDescriptorImageInfo.Buffer cleanWriteInfo =
+					VkComputeHelper.imgInfo(stack, 0L, this.cleanWorld.imageView());
 			VkDescriptorImageInfo.Buffer cleanReadInfo =
-					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.cleanWorldView);
-			VkDescriptorImageInfo.Buffer seedAWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedAView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.cleanWorld.imageView());
+			VkDescriptorImageInfo.Buffer seedAWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedA.imageView());
 			VkDescriptorImageInfo.Buffer seedAReadInfo =
-					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedAView);
-			VkDescriptorImageInfo.Buffer seedBWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedBView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedA.imageView());
+			VkDescriptorImageInfo.Buffer seedBWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaSeedB.imageView());
 			VkDescriptorImageInfo.Buffer seedBReadInfo =
-					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedBView);
-			VkDescriptorImageInfo.Buffer barrierWriteInfo = VkComputeHelper.imgInfo(stack, 0L, this.jfaBarrierView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaSeedB.imageView());
+			VkDescriptorImageInfo.Buffer barrierWriteInfo =
+					VkComputeHelper.imgInfo(stack, 0L, this.jfaBarrier.imageView());
 			VkDescriptorImageInfo.Buffer barrierReadInfo =
-					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaBarrierView);
+					VkComputeHelper.imgInfo(stack, this.nearestSampler, this.jfaBarrier.imageView());
 			VkDescriptorImageInfo.Buffer finalSeedReadInfo =
 					VkComputeHelper.imgInfo(stack, this.nearestSampler, finalJfaSeedView);
 			VkDescriptorImageInfo.Buffer prevTempReadInfo =
@@ -777,8 +749,6 @@ public final class Reprojection6DofPipeline {
 					VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
 
 			ByteBuffer pushInt = stack.malloc(PUSH_INT_SIZE);
-			int outGroupsX = (outputWidth + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-			int outGroupsY = (outputHeight + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
 
 			// Pass 1a: Current frame depth splat
 			VK10.vkCmdBindPipeline(cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.splatPipeline);
@@ -791,11 +761,7 @@ public final class Reprojection6DofPipeline {
 					null);
 			pushInt.putInt(0, 0).position(0).limit(PUSH_INT_SIZE);
 			VK10.vkCmdPushConstants(cmdBuf, this.splatPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushInt);
-			VK10.vkCmdDispatch(
-					cmdBuf,
-					(worldWidth + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-					(worldHeight + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-					1);
+			VkComputeHelper.dispatchChecked(cmdBuf, worldWidth, worldHeight, WORKGROUP_SIZE);
 
 			// Pass 1b: Optional same-epoch history frame depth splat
 			if (hasHistory) {
@@ -808,11 +774,7 @@ public final class Reprojection6DofPipeline {
 						null);
 				pushInt.putInt(0, 1).position(0).limit(PUSH_INT_SIZE);
 				VK10.vkCmdPushConstants(cmdBuf, this.splatPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushInt);
-				VK10.vkCmdDispatch(
-						cmdBuf,
-						(histW + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-						(histH + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-						1);
+				VkComputeHelper.dispatchChecked(cmdBuf, histW, histH, WORKGROUP_SIZE);
 			}
 
 			VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
@@ -826,13 +788,11 @@ public final class Reprojection6DofPipeline {
 					0,
 					stack.longs(this.initSet),
 					null);
-			VK10.vkCmdDispatch(cmdBuf, outGroupsX, outGroupsY, 1);
+			VkComputeHelper.dispatchChecked(cmdBuf, outputWidth, outputHeight, WORKGROUP_SIZE);
 
 			VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
 
 			// Pass 3: Half-res depth-barrier-aware JFA ping-pong
-			int halfGroupsX = (this.allocatedHalfWidth + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-			int halfGroupsY = (this.allocatedHalfHeight + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
 			VK10.vkCmdBindPipeline(cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.jfaPipeline);
 			boolean readA = true;
 			for (int step = maxJfaStep; step >= 1; step >>= 1) {
@@ -841,7 +801,8 @@ public final class Reprojection6DofPipeline {
 						cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.jfaPipelineLayout, 0, stack.longs(set), null);
 				pushInt.putInt(0, step).position(0).limit(PUSH_INT_SIZE);
 				VK10.vkCmdPushConstants(cmdBuf, this.jfaPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushInt);
-				VK10.vkCmdDispatch(cmdBuf, halfGroupsX, halfGroupsY, 1);
+				VkComputeHelper.dispatchChecked(
+						cmdBuf, this.allocatedHalfWidth, this.allocatedHalfHeight, WORKGROUP_SIZE);
 				VkComputeHelper.recordComputeToComputeBarrier(cmdBuf, stack);
 				readA = !readA;
 			}
@@ -855,7 +816,7 @@ public final class Reprojection6DofPipeline {
 					0,
 					stack.longs(this.compositeSet),
 					null);
-			VK10.vkCmdDispatch(cmdBuf, outGroupsX, outGroupsY, 1);
+			VkComputeHelper.dispatchChecked(cmdBuf, outputWidth, outputHeight, WORKGROUP_SIZE);
 
 			VkComputeHelper.recordBarrier(
 					cmdBuf,
@@ -897,6 +858,11 @@ public final class Reprojection6DofPipeline {
 			VkComputeHelper.destroyShader(device, this.jfaShaderModule);
 			VkComputeHelper.destroyShader(device, this.compositeShaderModule);
 		}
+		clearHandlesOnly();
+	}
+
+	public void clearHandlesOnly() {
+		clearTransientHandlesOnly();
 		this.uboBuffer = 0L;
 		this.uboAllocation = 0L;
 		this.uboMappedAddress = 0L;
@@ -935,38 +901,64 @@ public final class Reprojection6DofPipeline {
 			if (this.histTargetDepthBuffer != 0L) {
 				Vma.vmaDestroyBuffer(device.vma(), this.histTargetDepthBuffer, this.histTargetDepthAllocation);
 			}
-			VkComputeHelper.destroyImage(device, this.cleanWorldImage, this.cleanWorldAllocation, this.cleanWorldView);
-			VkComputeHelper.destroyImage(device, this.jfaSeedAImage, this.jfaSeedAAllocation, this.jfaSeedAView);
-			VkComputeHelper.destroyImage(device, this.jfaSeedBImage, this.jfaSeedBAllocation, this.jfaSeedBView);
-			VkComputeHelper.destroyImage(device, this.jfaBarrierImage, this.jfaBarrierAllocation, this.jfaBarrierView);
-			VkComputeHelper.destroyImage(
-					device, this.temporalStateAImage, this.temporalStateAAllocation, this.temporalStateAView);
-			VkComputeHelper.destroyImage(
-					device, this.temporalStateBImage, this.temporalStateBAllocation, this.temporalStateBView);
 		}
+		if (this.cleanWorld != null) {
+			this.cleanWorld.destroy(device);
+			this.cleanWorld = null;
+		}
+		if (this.jfaSeedA != null) {
+			this.jfaSeedA.destroy(device);
+			this.jfaSeedA = null;
+		}
+		if (this.jfaSeedB != null) {
+			this.jfaSeedB.destroy(device);
+			this.jfaSeedB = null;
+		}
+		if (this.jfaBarrier != null) {
+			this.jfaBarrier.destroy(device);
+			this.jfaBarrier = null;
+		}
+		if (this.temporalStateA != null) {
+			this.temporalStateA.destroy(device);
+			this.temporalStateA = null;
+		}
+		if (this.temporalStateB != null) {
+			this.temporalStateB.destroy(device);
+			this.temporalStateB = null;
+		}
+		clearTransientHandlesOnly();
+	}
+
+	private void clearTransientHandlesOnly() {
 		this.targetDepthBuffer = 0L;
 		this.targetDepthAllocation = 0L;
 		this.histTargetDepthBuffer = 0L;
 		this.histTargetDepthAllocation = 0L;
 		this.depthSsboSizeBytes = 0L;
-		this.cleanWorldImage = 0L;
-		this.cleanWorldAllocation = 0L;
-		this.cleanWorldView = 0L;
-		this.jfaSeedAImage = 0L;
-		this.jfaSeedAAllocation = 0L;
-		this.jfaSeedAView = 0L;
-		this.jfaSeedBImage = 0L;
-		this.jfaSeedBAllocation = 0L;
-		this.jfaSeedBView = 0L;
-		this.jfaBarrierImage = 0L;
-		this.jfaBarrierAllocation = 0L;
-		this.jfaBarrierView = 0L;
-		this.temporalStateAImage = 0L;
-		this.temporalStateAAllocation = 0L;
-		this.temporalStateAView = 0L;
-		this.temporalStateBImage = 0L;
-		this.temporalStateBAllocation = 0L;
-		this.temporalStateBView = 0L;
+		if (this.cleanWorld != null) {
+			this.cleanWorld.clearHandlesOnly();
+			this.cleanWorld = null;
+		}
+		if (this.jfaSeedA != null) {
+			this.jfaSeedA.clearHandlesOnly();
+			this.jfaSeedA = null;
+		}
+		if (this.jfaSeedB != null) {
+			this.jfaSeedB.clearHandlesOnly();
+			this.jfaSeedB = null;
+		}
+		if (this.jfaBarrier != null) {
+			this.jfaBarrier.clearHandlesOnly();
+			this.jfaBarrier = null;
+		}
+		if (this.temporalStateA != null) {
+			this.temporalStateA.clearHandlesOnly();
+			this.temporalStateA = null;
+		}
+		if (this.temporalStateB != null) {
+			this.temporalStateB.clearHandlesOnly();
+			this.temporalStateB = null;
+		}
 		this.allocatedOutputWidth = 0;
 		this.allocatedOutputHeight = 0;
 		this.allocatedHalfWidth = 0;

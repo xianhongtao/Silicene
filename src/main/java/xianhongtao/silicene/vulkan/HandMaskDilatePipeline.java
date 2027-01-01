@@ -170,9 +170,7 @@ public final class HandMaskDilatePipeline {
 
 			VK10.vkCmdPushConstants(cmdBuf, this.pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);
 
-			int groupsX = (width + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-			int groupsY = (height + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-			VK10.vkCmdDispatch(cmdBuf, groupsX, groupsY, 1);
+			VkComputeHelper.dispatchChecked(cmdBuf, width, height, WORKGROUP_SIZE);
 
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
 		}
@@ -189,6 +187,10 @@ public final class HandMaskDilatePipeline {
 			}
 			VkComputeHelper.destroyShader(device, this.shaderModule);
 		}
+		clearHandlesOnly();
+	}
+
+	public void clearHandlesOnly() {
 		this.descriptorPool = 0L;
 		for (int i = 0; i < RING_SLOTS; i++) {
 			this.depthCopySets[i] = 0L;
