@@ -10,10 +10,16 @@ public final class PoseSampler {
 	private static final float MIN_PITCH_DEG = -90.0f;
 	private static final float MAX_PITCH_DEG = 90.0f;
 	private static final float TELEPORT_REANCHOR_THRESHOLD_DEG = 25.0f;
+	private static final float MIN_ORBIT_DISTANCE = 1.0e-4f;
+
+	private record OrbitState(boolean active, float distance) {
+		private static final OrbitState NONE = new OrbitState(false, 0.0f);
+	}
 
 	private final Object lock = new Object();
 	private final AtomicReference<CameraPose> latestPose = new AtomicReference<>();
 	private final AtomicReference<CameraPose> worldRenderPose = new AtomicReference<>();
+	private final AtomicReference<OrbitState> orbitState = new AtomicReference<>(OrbitState.NONE);
 	private final AtomicLong sequence = new AtomicLong();
 	private final AtomicLong continuityEpoch = new AtomicLong(1L);
 	private final TickTrajectoryBuffer trajectoryBuffer = new TickTrajectoryBuffer();
@@ -34,6 +40,11 @@ public final class PoseSampler {
 	private double posX;
 	private double posY;
 	private double posZ;
+	private boolean orbitActive;
+	private float orbitDistance;
+	private double pivotX;
+	private double pivotY;
+	private double pivotZ;
 	private Matrix4f projMatrix;
 
 	public void setRawInputActive(boolean active) {
@@ -51,10 +62,13 @@ public final class PoseSampler {
 	public long incrementContinuityEpoch() {
 		long next = this.continuityEpoch.incrementAndGet();
 		this.trajectoryBuffer.reset(next);
+		this.orbitState.set(OrbitState.NONE);
 		synchronized (this.lock) {
 			this.hasLastCameraBaseAngles = false;
 			this.lastCameraBaseYawDeg = 0.0f;
 			this.lastCameraBasePitchDeg = 0.0f;
+			this.orbitActive = false;
+			this.orbitDistance = 0.0f;
 		}
 		return next;
 	}
@@ -88,6 +102,19 @@ public final class PoseSampler {
 			return latest;
 		}
 		float fovYDeg = (sample.fovYDeg() > 0.0f) ? sample.fovYDeg() : latest.fovYDeg();
+		double camX = sample.x();
+		double camY = sample.y();
+		double camZ = sample.z();
+		OrbitState orbit = this.orbitState.get();
+		if (orbit.active() && orbit.distance() > MIN_ORBIT_DISTANCE) {
+			double yawRad = Math.toRadians(latest.yawDeg());
+			double pitchRad = Math.toRadians(latest.pitchDeg());
+			double cosPitch = Math.cos(pitchRad);
+			double d = orbit.distance();
+			camX = sample.x() + d * cosPitch * Math.sin(yawRad);
+			camY = sample.y() + d * Math.sin(pitchRad);
+			camZ = sample.z() - d * cosPitch * Math.cos(yawRad);
+		}
 		return new CameraPose(
 				latest.yawDeg(),
 				latest.pitchDeg(),
@@ -96,9 +123,9 @@ public final class PoseSampler {
 				latest.aspect(),
 				latest.timestampNanos(),
 				latest.sequence(),
-				sample.x(),
-				sample.y(),
-				sample.z(),
+				camX,
+				camY,
+				camZ,
 				latest.viewRotMatrix(),
 				latest.projMatrix(),
 				latest.continuityEpoch(),
@@ -137,13 +164,38 @@ public final class PoseSampler {
 	 * Updates the latest world position sampled on the MC main thread (for 6DoF translation).
 	 */
 	public void updateLatestPosition(double x, double y, double z) {
+		updateLatestCameraGeometry(x, y, z, x, y, z, false, 0.0f);
+	}
+
+	/**
+	 * Updates the latest camera position and optional third-person orbital geometry (pivot eye position
+	 * and post-collision orbit radius) so 1000Hz raw mouse rotation orbits around the player instead
+	 * of rotating in place.
+	 */
+	public void updateLatestCameraGeometry(
+			double pivotX,
+			double pivotY,
+			double pivotZ,
+			double camX,
+			double camY,
+			double camZ,
+			boolean orbitActive,
+			float orbitDistance) {
 		long now = System.nanoTime();
 		long seq = this.sequence.incrementAndGet();
 		long epoch = this.continuityEpoch.get();
+		boolean useOrbit = orbitActive && orbitDistance > MIN_ORBIT_DISTANCE;
+		float clampedDist = useOrbit ? orbitDistance : 0.0f;
 		synchronized (this.lock) {
-			this.posX = x;
-			this.posY = y;
-			this.posZ = z;
+			this.posX = camX;
+			this.posY = camY;
+			this.posZ = camZ;
+			this.pivotX = pivotX;
+			this.pivotY = pivotY;
+			this.pivotZ = pivotZ;
+			this.orbitActive = useOrbit;
+			this.orbitDistance = clampedDist;
+			this.orbitState.set(useOrbit ? new OrbitState(true, clampedDist) : OrbitState.NONE);
 			if (this.hasAnchor) {
 				float targetYaw = this.anchorYawDeg + this.rawDeltaYawDeg;
 				float targetPitch = clampPitch(this.anchorPitchDeg + this.rawDeltaPitchDeg);
@@ -297,6 +349,18 @@ public final class PoseSampler {
 			} else {
 				CameraPose latest = this.latestPose.get();
 				if (latest != null) {
+					double camX = this.posX;
+					double camY = this.posY;
+					double camZ = this.posZ;
+					if (this.orbitActive && this.orbitDistance > MIN_ORBIT_DISTANCE) {
+						double yawRad = Math.toRadians(latest.yawDeg());
+						double pitchRad = Math.toRadians(latest.pitchDeg());
+						double cosPitch = Math.cos(pitchRad);
+						double d = this.orbitDistance;
+						camX = this.pivotX + d * cosPitch * Math.sin(yawRad);
+						camY = this.pivotY + d * Math.sin(pitchRad);
+						camZ = this.pivotZ - d * cosPitch * Math.cos(yawRad);
+					}
 					this.latestPose.set(new CameraPose(
 							latest.yawDeg(),
 							latest.pitchDeg(),
@@ -305,9 +369,9 @@ public final class PoseSampler {
 							pose.aspect(),
 							latest.timestampNanos(),
 							latest.sequence(),
-							this.posX,
-							this.posY,
-							this.posZ,
+							camX,
+							camY,
+							camZ,
 							null,
 							this.projMatrix,
 							epoch));
@@ -328,6 +392,7 @@ public final class PoseSampler {
 		this.worldRenderPose.set(null);
 		long next = this.continuityEpoch.incrementAndGet();
 		this.trajectoryBuffer.reset(next);
+		this.orbitState.set(OrbitState.NONE);
 		synchronized (this.lock) {
 			this.hasAnchor = false;
 			this.anchorYawDeg = 0.0f;
@@ -340,12 +405,50 @@ public final class PoseSampler {
 			this.posX = 0.0;
 			this.posY = 0.0;
 			this.posZ = 0.0;
+			this.orbitActive = false;
+			this.orbitDistance = 0.0f;
+			this.pivotX = 0.0;
+			this.pivotY = 0.0;
+			this.pivotZ = 0.0;
 			this.projMatrix = null;
 			this.latestPose.set(null);
 		}
 	}
 
+	/**
+	 * Computes the world-space orbital camera position matching Minecraft's
+	 * {@code Camera.setRotation(yawDeg, pitchDeg)} followed by {@code Camera.move(-orbitDistance, 0, 0)}.
+	 */
+	public static void computeOrbitCameraPosition(
+			double pivotX,
+			double pivotY,
+			double pivotZ,
+			float yawDeg,
+			float pitchDeg,
+			float orbitDistance,
+			double[] outXyz) {
+		double yawRad = Math.toRadians(yawDeg);
+		double pitchRad = Math.toRadians(pitchDeg);
+		double cosPitch = Math.cos(pitchRad);
+		double d = orbitDistance;
+		outXyz[0] = pivotX + d * cosPitch * Math.sin(yawRad);
+		outXyz[1] = pivotY + d * Math.sin(pitchRad);
+		outXyz[2] = pivotZ - d * cosPitch * Math.cos(yawRad);
+	}
+
 	private CameraPose buildPoseLocked(float yawDeg, float pitchDeg, long now, long seq, long epoch) {
+		double camX = this.posX;
+		double camY = this.posY;
+		double camZ = this.posZ;
+		if (this.orbitActive && this.orbitDistance > MIN_ORBIT_DISTANCE) {
+			double yawRad = Math.toRadians(yawDeg);
+			double pitchRad = Math.toRadians(pitchDeg);
+			double cosPitch = Math.cos(pitchRad);
+			double d = this.orbitDistance;
+			camX = this.pivotX + d * cosPitch * Math.sin(yawRad);
+			camY = this.pivotY + d * Math.sin(pitchRad);
+			camZ = this.pivotZ - d * cosPitch * Math.cos(yawRad);
+		}
 		return new CameraPose(
 				yawDeg,
 				pitchDeg,
@@ -354,9 +457,9 @@ public final class PoseSampler {
 				this.aspect,
 				now,
 				seq,
-				this.posX,
-				this.posY,
-				this.posZ,
+				camX,
+				camY,
+				camZ,
 				null,
 				this.projMatrix,
 				epoch);

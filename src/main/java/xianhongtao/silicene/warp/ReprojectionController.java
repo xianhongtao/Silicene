@@ -11,6 +11,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 import net.minecraft.client.Camera;
+import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.player.LocalPlayer;
@@ -80,6 +81,8 @@ public final class ReprojectionController {
 	private final Matrix4f capturedLevelProjMatrix = new Matrix4f();
 	private boolean hasCapturedLevelProj;
 	private final float[] pendingCameraRawAngles = new float[2];
+	private final double[] orbitCheckScratch = new double[3];
+	private CameraType lastCameraType;
 
 	private int activeAsyncWriteSlot = -1;
 	private int pendingPublishSlot = -1;
@@ -128,6 +131,7 @@ public final class ReprojectionController {
 		if (mc.gameRenderer == null || mc.gameRenderer.mainCamera() != camera) {
 			return;
 		}
+		syncCameraTypeTransition(mc);
 		this.lastCameraUpdateNanos = System.nanoTime();
 		this.poseSampler.recordCameraBaseAngles(baseYaw, basePitch);
 		if (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed() && this.rawMouse.isForwardingActive()) {
@@ -213,6 +217,7 @@ public final class ReprojectionController {
 	 * Wait-free main-thread pre-frame hook: NEVER cancels renderFrame and NEVER sleeps.
 	 */
 	public void onBeforeRenderFrame(Minecraft mc) {
+		syncCameraTypeTransition(mc);
 		this.asyncThread.setGuiOpen(mc.gui.screen() != null);
 		this.rawMouse.updateState(mc, isSwapchainTakenOver());
 		if (mc.getWindow() != null) {
@@ -233,20 +238,43 @@ public final class ReprojectionController {
 		}
 	}
 
-	public void onCameraUpdated(Camera camera) {
+	public void onCameraUpdated(Camera camera, Vec3 pivotPos) {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.gameRenderer != null && mc.gameRenderer.mainCamera() == camera && camera.isInitialized()) {
 			Vec3 pos = camera.position();
+			if (pivotPos != null
+					&& camera.isDetached()
+					&& mc.options != null
+					&& !mc.options.getCameraType().isFirstPerson()) {
+				float orbitDist = (float) pos.distanceTo(pivotPos);
+				if (orbitDist > 1.0e-4f) {
+					PoseSampler.computeOrbitCameraPosition(
+							pivotPos.x,
+							pivotPos.y,
+							pivotPos.z,
+							camera.yRot(),
+							camera.xRot(),
+							orbitDist,
+							this.orbitCheckScratch);
+					double dx = this.orbitCheckScratch[0] - pos.x;
+					double dy = this.orbitCheckScratch[1] - pos.y;
+					double dz = this.orbitCheckScratch[2] - pos.z;
+					if ((dx * dx + dy * dy + dz * dz) < 0.01) {
+						this.poseSampler.updateLatestCameraGeometry(
+								pivotPos.x, pivotPos.y, pivotPos.z, pos.x, pos.y, pos.z, true, orbitDist);
+						return;
+					}
+				}
+			}
 			this.poseSampler.updateLatestPosition(pos.x, pos.y, pos.z);
 		}
 	}
 
 	public void onClientTick(Minecraft mc) {
-		if (mc.level == null
-				|| mc.gameRenderer == null
-				|| !mc.options.getCameraType().isFirstPerson()) {
+		if (mc.level == null || mc.gameRenderer == null) {
 			return;
 		}
+		syncCameraTypeTransition(mc);
 		Entity camEntity = mc.getCameraEntity();
 		if (camEntity == null) {
 			camEntity = mc.player;
@@ -273,9 +301,29 @@ public final class ReprojectionController {
 		this.rawMouse.clearPendingCounts();
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.player != null) {
-			this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+			boolean mirrored = mc.options != null && mc.options.getCameraType().isMirrored();
+			float camYaw = mc.player.getYRot() + (mirrored ? 180.0f : 0.0f);
+			float camPitch = mirrored ? -mc.player.getXRot() : mc.player.getXRot();
+			this.poseSampler.updateFromGameAngles(camYaw, camPitch, true);
 			Vec3 eyePos = mc.player.getEyePosition();
 			this.poseSampler.updateLatestPosition(eyePos.x, eyePos.y, eyePos.z);
+		}
+	}
+
+	private void syncCameraTypeTransition(Minecraft mc) {
+		if (mc == null || mc.options == null) {
+			return;
+		}
+		CameraType current = mc.options.getCameraType();
+		if (current == null) {
+			return;
+		}
+		CameraType prev = this.lastCameraType;
+		this.lastCameraType = current;
+		if (prev != null && prev != current) {
+			this.poseSampler.incrementContinuityEpoch();
+			this.cameraPreRotation.reset();
+			this.poseSampler.clearRawDelta();
 		}
 	}
 
@@ -638,6 +686,7 @@ public final class ReprojectionController {
 		this.activeOverscanLayout = OverscanController.Layout.identity(0, 0);
 		this.capturedWorldLayout = OverscanController.Layout.identity(0, 0);
 		this.activePreRotationOffset = CameraPreRotation.Offset.ZERO;
+		this.lastCameraType = null;
 
 		VulkanDevice device = RenderPearlBridge.getVulkanDevice().orElse(null);
 		this.asyncThread.stopAndDestroy(device);

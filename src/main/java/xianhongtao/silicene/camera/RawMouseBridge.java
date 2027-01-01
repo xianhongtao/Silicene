@@ -59,7 +59,7 @@ public final class RawMouseBridge {
 				this.rawInput.setForwarding(false);
 				this.poseSampler.setRawInputActive(false);
 				if (mc.player != null) {
-					this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
+					reanchorToCameraFallback(mc);
 				} else {
 					this.poseSampler.clearRawDelta();
 				}
@@ -78,7 +78,7 @@ public final class RawMouseBridge {
 			if (this.rawInput.isActive() || this.poseSampler.isRawInputActive()) {
 				this.rawInput.setActive(false, 0.0f, 0.0f);
 				this.poseSampler.setRawInputActive(false);
-				this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
+				reanchorToCameraFallback(mc);
 			}
 			return;
 		}
@@ -86,7 +86,7 @@ public final class RawMouseBridge {
 		if (!this.rawInput.isActive()) {
 			// Anchor once from the live mainCamera base pose (falling back to player pose if not yet sampled)
 			// before switching exclusively to the continuous raw stream.
-			this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
+			reanchorToCameraFallback(mc);
 			this.poseSampler.setRawInputActive(true);
 		}
 
@@ -95,9 +95,18 @@ public final class RawMouseBridge {
 		double f3 = f * f * f;
 		boolean scoping = mc.options.getCameraType().isFirstPerson() && mc.player.isScoping();
 		double degPerCount = (scoping ? f3 : f3 * 8.0) * 0.15;
+		boolean mirrored = mc.options.getCameraType().isMirrored();
 		float xSign = Boolean.TRUE.equals(mc.options.invertMouseX().get()) ? -1.0f : 1.0f;
-		float ySign = Boolean.TRUE.equals(mc.options.invertMouseY().get()) ? -1.0f : 1.0f;
+		// In THIRD_PERSON_FRONT (mirrored), camera.xRot = -entity.xRot, so raw pitch delta sign is inverted.
+		float ySign = (Boolean.TRUE.equals(mc.options.invertMouseY().get()) ? -1.0f : 1.0f) * (mirrored ? -1.0f : 1.0f);
 		this.rawInput.setActive(true, (float) (degPerCount * xSign), (float) (degPerCount * ySign));
+	}
+
+	private void reanchorToCameraFallback(Minecraft mc) {
+		boolean mirrored = mc.options.getCameraType().isMirrored();
+		float fallbackYaw = mc.player.getYRot() + (mirrored ? 180.0f : 0.0f);
+		float fallbackPitch = mirrored ? -mc.player.getXRot() : mc.player.getXRot();
+		this.poseSampler.reanchorToLastCameraBaseOrFallback(fallbackYaw, fallbackPitch);
 	}
 
 	/**

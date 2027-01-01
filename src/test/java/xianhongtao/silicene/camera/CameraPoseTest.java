@@ -2,6 +2,7 @@ package xianhongtao.silicene.camera;
 
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
@@ -348,6 +349,88 @@ final class CameraPoseTest {
 
 		Matrix4f expectedDst = new Matrix4f(bob).mul(presentPose.computeEulerWorldViewRotationMatrix(new Matrix4f()));
 		assertTrue(dstOut.equals(expectedDst, 1e-5f), "Expected dstViewRot to preserve bobView matrix");
+	}
+
+	@Test
+	void thirdPersonOrbitPositionMatchesMinecraftMoveAndKeepsPivotCentered() {
+		double pivotX = 12.5;
+		double pivotY = 66.62;
+		double pivotZ = -48.25;
+		float dist = 4.0f;
+		float[][] angles = {
+			{0.0f, 0.0f}, // Third-person back, facing +Z
+			{180.0f, 0.0f}, // Third-person front (mirrored), facing -Z
+			{90.0f, 30.0f}, // Back, looking down-west
+			{270.0f, -30.0f}, // Front (mirrored), looking up-east
+			{-137.5f, 42.25f}, // Arbitrary diagonal
+			{42.5f, -42.25f} // Mirrored counterpart
+		};
+
+		double[] out = new double[3];
+		for (float[] pair : angles) {
+			float yaw = pair[0];
+			float pitch = pair[1];
+			PoseSampler.computeOrbitCameraPosition(pivotX, pivotY, pivotZ, yaw, pitch, dist, out);
+
+			// Ground truth from Minecraft Camera.setRotation + Camera.move(-dist, 0, 0).
+			Quaternionf qMc = new Quaternionf()
+					.rotationYXZ((float) Math.PI - (float) Math.toRadians(yaw), -(float) Math.toRadians(pitch), 0.0f);
+			Vector3f mcOffset = new Vector3f(0.0f, 0.0f, dist).rotate(qMc);
+			assertEquals(pivotX + mcOffset.x, out[0], 1e-4);
+			assertEquals(pivotY + mcOffset.y, out[1], 1e-4);
+			assertEquals(pivotZ + mcOffset.z, out[2], 1e-4);
+
+			// Pivot relative to camera must project strictly to (0, 0, -dist) in view space.
+			CameraPose pose = new CameraPose(
+					yaw, pitch, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L, out[0], out[1], out[2], null, null, 1L);
+			Matrix4f viewRot = pose.computeWorldViewRotationMatrix(new Matrix4f());
+			Vector4f pivotInView = viewRot.transform(new Vector4f(
+					(float) (pivotX - out[0]), (float) (pivotY - out[1]), (float) (pivotZ - out[2]), 1.0f));
+			assertEquals(0.0f, pivotInView.x, 1e-4f);
+			assertEquals(0.0f, pivotInView.y, 1e-4f);
+			assertEquals(-dist, pivotInView.z, 1e-4f);
+		}
+	}
+
+	@Test
+	void poseSamplerOrbitsAroundPivotDuringRawRotationAndSmoothedTicks() {
+		PoseSampler sampler = new PoseSampler();
+		sampler.updateFromGameAngles(0.0f, 0.0f, true);
+		sampler.setRawInputActive(true);
+		// Third-person back at pivot (10, 64, 20), yaw=0 -> cam at (10, 64, 16)
+		sampler.updateLatestCameraGeometry(10.0, 64.0, 20.0, 10.0, 64.0, 16.0, true, 4.0f);
+
+		// Raw mouse rotates +90 deg yaw (facing -X): camera must orbit to (14, 64, 20), NOT stay at (10, 64, 16).
+		CameraPose orbited = sampler.addRawMouseAngleDelta(90.0f, 0.0f);
+		assertEquals(90.0f, orbited.yawDeg(), 1e-4f);
+		assertEquals(14.0, orbited.posX(), 1e-4);
+		assertEquals(64.0, orbited.posY(), 1e-4);
+		assertEquals(20.0, orbited.posZ(), 1e-4);
+
+		// Record 2 smoothed tick pivot positions moving +Z: samplePresentPose must orbit around the smoothed pivot.
+		long t0 = 1_000_000_000L;
+		long tickNs = TickTrajectoryBuffer.NOMINAL_TICK_NANOS;
+		sampler.recordTickPosition(10.0, 64.0, 20.0, 70.0f, CameraEffects.NONE, t0);
+		sampler.recordTickPosition(10.0, 64.0, 22.0, 70.0f, CameraEffects.NONE, t0 + tickNs);
+		CameraPose midSmoothed = sampler.samplePresentPose(t0 + tickNs + 25_000_000L);
+		assertEquals(14.0, midSmoothed.posX(), 1e-3);
+		assertEquals(64.0, midSmoothed.posY(), 1e-3);
+		assertTrue(
+				midSmoothed.posZ() > 20.5 && midSmoothed.posZ() < 21.5,
+				"Expected mid-tick smoothed Z in (20.5, 21.5), got " + midSmoothed.posZ());
+
+		CameraPose endSmoothed = sampler.samplePresentPose(t0 + 3L * tickNs);
+		assertEquals(14.0, endSmoothed.posX(), 1e-3);
+		assertEquals(64.0, endSmoothed.posY(), 1e-3);
+		assertEquals(22.0, endSmoothed.posZ(), 1e-3);
+
+		// Perspective switch increments continuityEpoch, clearing stale orbit state and trajectory buffer.
+		sampler.incrementContinuityEpoch();
+		sampler.updateLatestPosition(10.0, 64.0, 22.0);
+		CameraPose firstPerson = sampler.samplePresentPose(t0 + 4L * tickNs);
+		assertEquals(10.0, firstPerson.posX(), 1e-4);
+		assertEquals(64.0, firstPerson.posY(), 1e-4);
+		assertEquals(22.0, firstPerson.posZ(), 1e-4);
 	}
 
 	@Test
