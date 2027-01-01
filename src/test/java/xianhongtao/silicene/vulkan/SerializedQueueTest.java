@@ -85,10 +85,18 @@ final class SerializedQueueTest {
 							return VK10.VK_SUCCESS;
 						},
 						"submitAfterLost"));
-		assertEquals(VK10.VK_ERROR_DEVICE_LOST, queue.executePresent(true, () -> {
-			calls.incrementAndGet();
-			return VK10.VK_SUCCESS;
-		}));
+		assertThrows(
+				SerializedQueue.DeviceLostException.class,
+				() -> queue.executePresent(true, () -> {
+					calls.incrementAndGet();
+					return VK10.VK_SUCCESS;
+				}));
+		assertThrows(
+				SerializedQueue.DeviceLostException.class,
+				() -> queue.executeAcquire(() -> {
+					calls.incrementAndGet();
+					return VK10.VK_SUCCESS;
+				}));
 		assertEquals(1, calls.get());
 
 		// Reset clears the circuit-breaker for a recreated device.

@@ -132,6 +132,10 @@ public final class FrameSlotRing {
 		return new ActiveFrame(this.inFlightSlots, mailbox, null, slot, null, 0L, 0L);
 	}
 
+	static boolean isFenceWaitDrained(int vkResult) {
+		return vkResult == VK10.VK_SUCCESS || vkResult == VK10.VK_ERROR_DEVICE_LOST;
+	}
+
 	public boolean drainAll(VulkanDevice device, FrameMailbox mailbox, long timeoutNanos) {
 		if (device == null) {
 			this.inFlightSlots.releaseAll(mailbox);

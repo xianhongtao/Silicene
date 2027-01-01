@@ -42,16 +42,9 @@ import java.util.List;
 public final class AsyncSwapchainPresenter {
 	private static final long ACQUIRE_TIMEOUT_NANOS = 100_000_000L;
 
-	private final InFlightSlotTracker inFlightSlots;
 	private volatile long lastDxgiDoneFenceValue;
 
-	public AsyncSwapchainPresenter() {
-		this(1);
-	}
-
-	public AsyncSwapchainPresenter(int framesInFlight) {
-		this.inFlightSlots = new InFlightSlotTracker(framesInFlight);
-	}
+	public AsyncSwapchainPresenter() {}
 
 	public enum Outcome {
 		PRESENTED,
@@ -122,18 +115,6 @@ public final class AsyncSwapchainPresenter {
 			}
 			return released;
 		}
-	}
-
-	public boolean hasInFlightSlot(int frameSlot) {
-		return this.inFlightSlots.hasInFlight(frameSlot);
-	}
-
-	public boolean releaseInFlightSlot(int frameSlot, FrameMailbox mailbox) {
-		return this.inFlightSlots.releaseFrameSlot(frameSlot, mailbox);
-	}
-
-	public int releaseAllInFlightSlots(FrameMailbox mailbox) {
-		return this.inFlightSlots.releaseAll(mailbox);
 	}
 
 	public static long selectRenderFinishedSemaphore(long[] semaphores, int imageIndex) {
@@ -340,22 +321,19 @@ public final class AsyncSwapchainPresenter {
 
 				VK10.vkResetFences(dev.vkDevice(), frame.acquireFence());
 				IntBuffer pImageIndex = stack.mallocInt(1);
-				int acquireRes = KHRSwapchain.vkAcquireNextImageKHR(
-						dev.vkDevice(),
-						swapchain,
-						ACQUIRE_TIMEOUT_NANOS,
-						VK10.VK_NULL_HANDLE,
-						frame.acquireFence(),
-						pImageIndex);
+				int acquireRes = ctx.queue()
+						.acquireNextImage(
+								dev,
+								swapchain,
+								ACQUIRE_TIMEOUT_NANOS,
+								VK10.VK_NULL_HANDLE,
+								frame.acquireFence(),
+								pImageIndex);
 				if (acquireRes == VK10.VK_TIMEOUT || acquireRes == VK10.VK_NOT_READY) {
 					return Outcome.NO_SLOT_OR_BUSY;
 				}
 				if (acquireRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
 					return Outcome.NEEDS_RESET;
-				}
-				if (acquireRes == VK10.VK_ERROR_DEVICE_LOST) {
-					ctx.queue().tripDeviceLost("vkAcquireNextImageKHR");
-					throw new SerializedQueue.DeviceLostException("vkAcquireNextImageKHR failed: VK_ERROR_DEVICE_LOST");
 				}
 				if (acquireRes != VK10.VK_SUCCESS && acquireRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
 					return Outcome.NO_SLOT_OR_BUSY;
@@ -465,9 +443,6 @@ public final class AsyncSwapchainPresenter {
 								ctx.guiOpen(),
 								telemetryUsed6Dof);
 
-				if (presentRes == VK10.VK_ERROR_DEVICE_LOST) {
-					throw new SerializedQueue.DeviceLostException("vkQueuePresentKHR failed: VK_ERROR_DEVICE_LOST");
-				}
 				if (presentRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
 						|| presentRes == KHRSwapchain.VK_SUBOPTIMAL_KHR
 						|| acquireRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {

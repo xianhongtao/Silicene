@@ -9,6 +9,7 @@ import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSubmitInfo;
 import xianhongtao.silicene.Silicene;
 
+import java.nio.IntBuffer;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -87,6 +88,12 @@ public final class SerializedQueue {
 				this.sharesGraphicsQueue, () -> VK10.vkQueueSubmit(this.execQueue.vkQueue(), submitInfo, fence), label);
 	}
 
+	public int acquireNextImage(
+			VulkanDevice dev, long swapchain, long timeoutNanos, long semaphore, long fence, IntBuffer pImageIndex) {
+		return executeAcquire(() -> KHRSwapchain.vkAcquireNextImageKHR(
+				dev.vkDevice(), swapchain, timeoutNanos, semaphore, fence, pImageIndex));
+	}
+
 	public int present(VulkanDevice dev, VkQueue presentQueue, VkPresentInfoKHR presentInfo) {
 		boolean sharesGraphics =
 				presentQueue.address() == dev.graphicsQueue().vkQueue().address();
@@ -125,9 +132,21 @@ public final class SerializedQueue {
 	 * Executes a queue present operation with conditional locking and device-lost circuit-breaking.
 	 * Package-private for unit testing without a live Vulkan driver.
 	 */
+	int executeAcquire(IntSupplier acquireOp) {
+		if (this.deviceLost.get()) {
+			throw new DeviceLostException("vkAcquireNextImageKHR aborted: Vulkan device is already lost");
+		}
+		int result = acquireOp.getAsInt();
+		if (result == VK10.VK_ERROR_DEVICE_LOST) {
+			tripDeviceLost("vkAcquireNextImageKHR");
+			throw new DeviceLostException("vkAcquireNextImageKHR failed: VK_ERROR_DEVICE_LOST");
+		}
+		return result;
+	}
+
 	int executePresent(boolean lockRequired, IntSupplier presentOp) {
 		if (this.deviceLost.get()) {
-			return VK10.VK_ERROR_DEVICE_LOST;
+			throw new DeviceLostException("vkQueuePresentKHR aborted: Vulkan device is already lost");
 		}
 		int result;
 		if (lockRequired) {
@@ -142,6 +161,7 @@ public final class SerializedQueue {
 		}
 		if (result == VK10.VK_ERROR_DEVICE_LOST) {
 			tripDeviceLost("vkQueuePresentKHR");
+			throw new DeviceLostException("vkQueuePresentKHR failed: VK_ERROR_DEVICE_LOST");
 		}
 		return result;
 	}

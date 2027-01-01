@@ -1,6 +1,7 @@
 package xianhongtao.silicene.vulkan;
 
 import org.junit.jupiter.api.Test;
+import org.lwjgl.vulkan.VK10;
 import xianhongtao.silicene.camera.CameraPose;
 import xianhongtao.silicene.warp.FrameMailbox;
 
@@ -87,5 +88,13 @@ final class FrameSlotRingTest {
 
 		assertFalse(ring.hasInFlightSlot(0));
 		assertEquals(FrameMailbox.SlotState.READY, mailbox.getSlot(s0).state.get());
+	}
+
+	@Test
+	void fenceWaitDrainedAcceptsOnlySuccessOrDeviceLost() {
+		assertTrue(FrameSlotRing.isFenceWaitDrained(VK10.VK_SUCCESS));
+		assertTrue(FrameSlotRing.isFenceWaitDrained(VK10.VK_ERROR_DEVICE_LOST));
+		assertFalse(FrameSlotRing.isFenceWaitDrained(VK10.VK_TIMEOUT));
+		assertFalse(FrameSlotRing.isFenceWaitDrained(VK10.VK_ERROR_OUT_OF_HOST_MEMORY));
 	}
 }

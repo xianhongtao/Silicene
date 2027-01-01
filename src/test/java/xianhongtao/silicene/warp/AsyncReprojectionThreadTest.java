@@ -1,7 +1,6 @@
 package xianhongtao.silicene.warp;
 
 import org.junit.jupiter.api.Test;
-import org.lwjgl.vulkan.VK10;
 import xianhongtao.silicene.camera.PoseSampler;
 import xianhongtao.silicene.state.ReprojectionLifecycleManager;
 import xianhongtao.silicene.vulkan.MailboxGpuPool;
@@ -17,11 +16,6 @@ final class AsyncReprojectionThreadTest {
 
 	@Test
 	void fenceDrainTimeoutBlocksVulkanResourceDestruction() {
-		assertTrue(AsyncReprojectionThread.isFenceWaitDrained(VK10.VK_SUCCESS));
-		assertTrue(AsyncReprojectionThread.isFenceWaitDrained(VK10.VK_ERROR_DEVICE_LOST));
-		assertFalse(AsyncReprojectionThread.isFenceWaitDrained(VK10.VK_TIMEOUT));
-		assertFalse(AsyncReprojectionThread.isFenceWaitDrained(VK10.VK_ERROR_OUT_OF_HOST_MEMORY));
-
 		assertTrue(AsyncReprojectionThread.canDestroyVulkanResources(true, true));
 		assertFalse(AsyncReprojectionThread.canDestroyVulkanResources(true, false));
 		assertFalse(AsyncReprojectionThread.canDestroyVulkanResources(false, true));

@@ -50,7 +50,7 @@ public final class AsyncReprojectionThread {
 	private final Reprojection6DofPipeline[] pipelines6Dof = new Reprojection6DofPipeline[FRAMES_IN_FLIGHT];
 	private final FrameSlotRing frameSlots = new FrameSlotRing(FRAMES_IN_FLIGHT);
 	private final GpuLifecycleGate lifecycleGate = new GpuLifecycleGate();
-	private final AsyncSwapchainPresenter presenter = new AsyncSwapchainPresenter(FRAMES_IN_FLIGHT);
+	private final AsyncSwapchainPresenter presenter = new AsyncSwapchainPresenter();
 	private final ReprojectionTelemetry telemetry = new ReprojectionTelemetry();
 
 	private volatile boolean running;
@@ -400,10 +400,6 @@ public final class AsyncReprojectionThread {
 		return gpuDrained && !this.inFrame;
 	}
 
-	static boolean isFenceWaitDrained(int vkResult) {
-		return vkResult == VK10.VK_SUCCESS || vkResult == VK10.VK_ERROR_DEVICE_LOST;
-	}
-
 	static boolean canDestroyVulkanResources(boolean threadStopped, boolean gpuDrained) {
 		return threadStopped && gpuDrained;
 	}
@@ -429,45 +425,38 @@ public final class AsyncReprojectionThread {
 		this.thread = null;
 
 		VulkanDevice vkDev = dev != null ? dev : this.device;
-		boolean gpuDrained = false;
-		if (threadStopped) {
-			gpuDrained = this.frameSlots.drainAll(vkDev, this.mailbox, DRAIN_FENCE_TIMEOUT_NANOS);
-			if (gpuDrained) {
-				this.presenter.drainPendingDxgi(this.dxgiSurface);
-			}
-		}
-
-		boolean safeToDestroy = canDestroyVulkanResources(threadStopped, gpuDrained);
-		this.lifecycleGate.flushDeferred(safeToDestroy, "stopAndDestroy");
-		if (!safeToDestroy) {
-			if (!threadStopped) {
-				Silicene.LOGGER.error(
-						"Async reprojection thread '{}' did not terminate within {} ms; skipping Vulkan resource destruction to avoid use-after-free.",
-						t != null ? t.getName() : "unknown",
-						STOP_JOIN_TIMEOUT_MS);
-			} else {
-				Silicene.LOGGER.error(
-						"Async reprojection GPU fences did not drain within {} ms; skipping Vulkan resource destruction to avoid GPU use-after-free.",
-						DRAIN_FENCE_TIMEOUT_NANOS / 1_000_000L);
-			}
-			for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-				this.pipelines6Dof[i] = new Reprojection6DofPipeline();
-			}
-			this.frameSlots.clearHandlesOnly();
-			this.renderFinishedSemaphores = new long[0];
-			this.semaphoreSwapchainHandle = 0L;
-		} else {
-			this.frameSlots.destroy(vkDev, this.mailbox);
-			if (vkDev != null) {
-				for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					this.pipelines6Dof[i].destroy(vkDev);
-				}
-				destroyRenderFinishedSemaphoresLocked(vkDev);
-			} else {
-				this.renderFinishedSemaphores = new long[0];
-				this.semaphoreSwapchainHandle = 0L;
-			}
-		}
+		this.lifecycleGate.runWhenDrained(
+				() -> {
+					boolean gpuDrained = false;
+					if (threadStopped) {
+						gpuDrained = this.frameSlots.drainAll(vkDev, this.mailbox, DRAIN_FENCE_TIMEOUT_NANOS);
+						if (gpuDrained) {
+							this.presenter.drainPendingDxgi(this.dxgiSurface);
+						}
+					}
+					return canDestroyVulkanResources(threadStopped, gpuDrained);
+				},
+				() -> {
+					this.frameSlots.destroy(vkDev, this.mailbox);
+					if (vkDev != null) {
+						for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+							this.pipelines6Dof[i].destroy(vkDev);
+						}
+						destroyRenderFinishedSemaphoresLocked(vkDev);
+					} else {
+						this.renderFinishedSemaphores = new long[0];
+						this.semaphoreSwapchainHandle = 0L;
+					}
+				},
+				() -> {
+					for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+						this.pipelines6Dof[i] = new Reprojection6DofPipeline();
+					}
+					this.frameSlots.clearHandlesOnly();
+					this.renderFinishedSemaphores = new long[0];
+					this.semaphoreSwapchainHandle = 0L;
+				},
+				"stopAndDestroy");
 		this.serializedQueue = null;
 		this.device = null;
 		this.surface = null;
