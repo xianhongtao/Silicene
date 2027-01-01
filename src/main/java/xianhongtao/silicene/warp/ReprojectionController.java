@@ -805,12 +805,12 @@ public final class ReprojectionController {
 
 	private static FramePacingPolicy.OutputTarget resolveOutputTarget(Minecraft mc, SiliceneConfig config) {
 		boolean vsync = Boolean.TRUE.equals(mc.options.enableVsync().get());
-		int maxFps = mc.options.framerateLimit().get();
 		float refresh = 60.0f;
 		VideoMode mode = mc.getWindow().getActiveVideoMode();
 		if (mode != null) {
 			refresh = mode.getRefreshRate();
 		}
-		return FramePacingPolicy.resolve(vsync, maxFps, refresh, config.isReprojectionInterpolation());
+		return FramePacingPolicy.resolve(
+				vsync, config.getOutputFpsLimit(), refresh, config.isReprojectionInterpolation());
 	}
 }

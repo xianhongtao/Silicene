@@ -4,6 +4,8 @@ import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
 import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
 import net.caffeinemc.mods.sodium.api.config.option.ControlValueFormatter;
 import net.caffeinemc.mods.sodium.api.config.structure.ConfigBuilder;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import xianhongtao.silicene.Silicene;
@@ -11,9 +13,22 @@ import xianhongtao.silicene.Silicene;
 public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 	public static final Identifier ENABLED_ID = Silicene.id("enabled");
 	public static final Identifier REPROJECTION_INTERPOLATION_ID = Silicene.id("reprojection_interpolation");
+	public static final Identifier OUTPUT_FPS_ID = Silicene.id("output_fps");
 	public static final Identifier HORIZONTAL_OVERSCAN_ID = Silicene.id("horizontal_overscan");
 	public static final Identifier VERTICAL_OVERSCAN_ID = Silicene.id("vertical_overscan");
 	public static final Identifier PREDICTION_STRENGTH_ID = Silicene.id("prediction_strength");
+
+	private static final Identifier SODIUM_VSYNC_ID = Identifier.parse("sodium:general.vsync");
+
+	private static final ControlValueFormatter OUTPUT_FPS_FORMATTER = value -> {
+		if (value <= SiliceneConfig.AUTO_OUTPUT_FPS) {
+			return Component.translatable("silicene.option.output_fps.auto");
+		}
+		if (value >= SiliceneConfig.UNLIMITED_OUTPUT_FPS) {
+			return Component.translatable("silicene.option.output_fps.unlimited");
+		}
+		return Component.translatable("silicene.option.output_fps.fps", value);
+	};
 
 	private static final ControlValueFormatter OVERSCAN_FORMATTER = value -> value <= 0
 			? Component.translatable("silicene.option.overscan.off")
@@ -22,6 +37,20 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 	private static final ControlValueFormatter PREDICTION_FORMATTER = value -> value <= 0
 			? Component.translatable("silicene.option.prediction.off")
 			: Component.translatable("silicene.option.prediction.percent", value);
+
+	private static Component buildOutputFpsTooltip(int value) {
+		Minecraft mc = Minecraft.getInstance();
+		boolean vsyncEnabled = mc != null
+				&& mc.options != null
+				&& Boolean.TRUE.equals(mc.options.enableVsync().get());
+		if (vsyncEnabled) {
+			return Component.translatable("silicene.option.output_fps.tooltip")
+					.append("\n\n")
+					.append(Component.translatable("silicene.option.output_fps.tooltip.vsync_locked")
+							.withStyle(ChatFormatting.YELLOW));
+		}
+		return Component.translatable("silicene.option.output_fps.tooltip");
+	}
 
 	@Override
 	public void registerConfigLate(ConfigBuilder builder) {
@@ -50,6 +79,24 @@ public final class SiliceneSodiumConfig implements ConfigEntryPoint {
 										.setBinding(
 												config::setReprojectionInterpolation,
 												config::isReprojectionInterpolation))
+								.addOption(builder.createIntegerOption(OUTPUT_FPS_ID)
+										.setName(Component.translatable("silicene.option.output_fps"))
+										.setTooltip(SiliceneSodiumConfig::buildOutputFpsTooltip)
+										.setRange(
+												SiliceneConfig.AUTO_OUTPUT_FPS,
+												SiliceneConfig.UNLIMITED_OUTPUT_FPS,
+												SiliceneConfig.OUTPUT_FPS_STEP)
+										.setValueFormatter(OUTPUT_FPS_FORMATTER)
+										.setDefaultValue(SiliceneConfig.AUTO_OUTPUT_FPS)
+										.setEnabledProvider(
+												state -> state.readBooleanOption(ENABLED_ID)
+														&& state.readBooleanOption(REPROJECTION_INTERPOLATION_ID)
+														&& !state.readBooleanOption(SODIUM_VSYNC_ID),
+												ENABLED_ID,
+												REPROJECTION_INTERPOLATION_ID,
+												SODIUM_VSYNC_ID)
+										.setStorageHandler(saveHandler)
+										.setBinding(config::setOutputFpsLimit, config::getOutputFpsLimit))
 								.addOption(builder.createIntegerOption(HORIZONTAL_OVERSCAN_ID)
 										.setName(Component.translatable("silicene.option.horizontal_overscan"))
 										.setTooltip(

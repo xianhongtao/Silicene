@@ -24,6 +24,10 @@ public final class SiliceneConfig {
 	public static final int MAX_PREDICTION_PERCENT = 150;
 	public static final int PREDICTION_STEP = 5;
 	public static final int DEFAULT_PREDICTION_PERCENT = 100;
+	public static final int AUTO_OUTPUT_FPS = 0;
+	public static final int MAX_MANUAL_OUTPUT_FPS = 360;
+	public static final int UNLIMITED_OUTPUT_FPS = 365;
+	public static final int OUTPUT_FPS_STEP = 5;
 
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -142,6 +146,14 @@ public final class SiliceneConfig {
 		this.data.predictionStrengthPercent = clampPrediction(predictionStrengthPercent);
 	}
 
+	public int getOutputFpsLimit() {
+		return this.data.outputFpsLimit;
+	}
+
+	public void setOutputFpsLimit(int outputFpsLimit) {
+		this.data.outputFpsLimit = clampOutputFps(outputFpsLimit);
+	}
+
 	public Path getConfigPath() {
 		return this.configPath;
 	}
@@ -152,6 +164,10 @@ public final class SiliceneConfig {
 
 	public static int clampPrediction(int value) {
 		return Math.max(MIN_PREDICTION_PERCENT, Math.min(MAX_PREDICTION_PERCENT, value));
+	}
+
+	public static int clampOutputFps(int value) {
+		return Math.max(AUTO_OUTPUT_FPS, Math.min(UNLIMITED_OUTPUT_FPS, value));
 	}
 
 	private static final class Data {
@@ -170,10 +186,14 @@ public final class SiliceneConfig {
 		@SerializedName("predictionStrengthPercent")
 		int predictionStrengthPercent = DEFAULT_PREDICTION_PERCENT;
 
+		@SerializedName("outputFpsLimit")
+		int outputFpsLimit = AUTO_OUTPUT_FPS;
+
 		void clamp() {
 			this.horizontalOverscanPercent = clampOverscan(this.horizontalOverscanPercent);
 			this.verticalOverscanPercent = clampOverscan(this.verticalOverscanPercent);
 			this.predictionStrengthPercent = clampPrediction(this.predictionStrengthPercent);
+			this.outputFpsLimit = clampOutputFps(this.outputFpsLimit);
 		}
 	}
 }
