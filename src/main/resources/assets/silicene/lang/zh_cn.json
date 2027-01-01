@@ -14,7 +14,5 @@
   "silicene.option.prediction_strength": "摄像机预转幅度",
   "silicene.option.prediction_strength.tooltip": "转动视角时，通过预测摄像机的运动来减少黑边",
   "silicene.option.prediction.off": "关闭",
-  "silicene.option.prediction.percent": "%s%%",
-  "silicene.option.six_dof": "6DoF 重投影（实验性）",
-  "silicene.option.six_dof.tooltip": "利用世界深度缓冲同时重投影镜头旋转与平移位移（相比 3DoF 会增加 GPU 开销）"
+  "silicene.option.prediction.percent": "%s%%"
 }

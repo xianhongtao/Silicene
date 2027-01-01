@@ -14,7 +14,5 @@
   "silicene.option.prediction_strength": "Camera Pre-Rotation",
   "silicene.option.prediction_strength.tooltip": "Reduces black edges while turning by predicting camera movement.",
   "silicene.option.prediction.off": "Off",
-  "silicene.option.prediction.percent": "%s%%",
-  "silicene.option.six_dof": "6DoF Reprojection (Experimental)",
-  "silicene.option.six_dof.tooltip": "Reprojects camera translation in addition to rotation using the world depth buffer. Higher GPU cost than 3DoF."
+  "silicene.option.prediction.percent": "%s%%"
 }
