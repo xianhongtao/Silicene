@@ -59,7 +59,7 @@ public final class RawMouseBridge {
 				this.rawInput.setForwarding(false);
 				this.poseSampler.setRawInputActive(false);
 				if (mc.player != null) {
-					this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+					this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
 				} else {
 					this.poseSampler.clearRawDelta();
 				}
@@ -78,14 +78,15 @@ public final class RawMouseBridge {
 			if (this.rawInput.isActive() || this.poseSampler.isRawInputActive()) {
 				this.rawInput.setActive(false, 0.0f, 0.0f);
 				this.poseSampler.setRawInputActive(false);
-				this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+				this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
 			}
 			return;
 		}
 
 		if (!this.rawInput.isActive()) {
-			// Anchor once from the live player pose before switching exclusively to the continuous raw stream.
-			this.poseSampler.updateFromGameAngles(mc.player.getYRot(), mc.player.getXRot(), true);
+			// Anchor once from the live mainCamera base pose (falling back to player pose if not yet sampled)
+			// before switching exclusively to the continuous raw stream.
+			this.poseSampler.reanchorToLastCameraBaseOrFallback(mc.player.getYRot(), mc.player.getXRot());
 			this.poseSampler.setRawInputActive(true);
 		}
 

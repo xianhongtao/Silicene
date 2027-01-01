@@ -251,11 +251,53 @@ final class CameraPoseTest {
 		sampler.addRawMouseAngleDelta(-12.0f, 3.0f);
 		assertEquals(-2.0f, sampler.getLatestPose().yawDeg(), 1e-5f);
 
-		// On turnPlayer, player.getYRot() is still 10.0 and only -0.5 deg arrived after drain.
+		// On Camera.setRotation, base camera yaw is still 10.0 and only -0.5 deg arrived after drain.
 		// Re-anchoring must eliminate the 12 deg drift while preserving the -0.5 deg live pending delta.
 		CameraPose synced = sampler.reanchorPreservingPendingRaw(10.0f, 0.0f, -0.5f, 0.25f);
 		assertEquals(9.5f, synced.yawDeg(), 1e-5f);
 		assertEquals(0.25f, synced.pitchDeg(), 1e-5f);
+	}
+
+	@Test
+	void decoupledCameraBaseAnglesTakePrecedenceOverEntityFallbackAndResetOnDiscontinuity() {
+		PoseSampler sampler = new PoseSampler();
+
+		// Before any Camera.setRotation sample, fallback entity rotation is used.
+		CameraPose initial = sampler.reanchorToLastCameraBaseOrFallback(180.0f, 15.0f);
+		assertEquals(180.0f, initial.yawDeg(), 1e-5f);
+		assertEquals(15.0f, initial.pitchDeg(), 1e-5f);
+
+		// Simulate a free-camera mod (e.g. elytra autopilot cameraDecoupled):
+		// entity faces (180, 15) while mainCamera looks at (45, -10).
+		sampler.recordCameraBaseAngles(45.0f, -10.0f);
+		sampler.setRawInputActive(true);
+		sampler.reanchorPreservingPendingRaw(45.0f, -10.0f, 0.0f, 0.0f);
+
+		// Raw mouse moves +4.0 yaw, -1.5 pitch: +3.0/-1.0 drained into free camera, +1.0/-0.5 still pending.
+		sampler.addRawMouseAngleDelta(3.0f, -1.0f);
+		sampler.addRawMouseAngleDelta(1.0f, -0.5f);
+		assertEquals(49.0f, sampler.getLatestPose().yawDeg(), 1e-5f);
+		assertEquals(-11.5f, sampler.getLatestPose().pitchDeg(), 1e-5f);
+
+		// Next Camera.setRotation sees updated free camera (48, -11) with pending (+1.0, -0.5):
+		// zero double-counting and zero snap-back toward entity (180, 15).
+		sampler.recordCameraBaseAngles(48.0f, -11.0f);
+		CameraPose afterSetRotation = sampler.reanchorPreservingPendingRaw(48.0f, -11.0f, 1.0f, -0.5f);
+		assertEquals(49.0f, afterSetRotation.yawDeg(), 1e-5f);
+		assertEquals(-11.5f, afterSetRotation.pitchDeg(), 1e-5f);
+
+		// GUI open/close or raw-input toggle must re-anchor to last mainCamera base (48, -11), not entity (180, 15).
+		sampler.setRawInputActive(false);
+		CameraPose onToggleOff = sampler.reanchorToLastCameraBaseOrFallback(180.0f, 15.0f);
+		assertEquals(48.0f, onToggleOff.yawDeg(), 1e-5f);
+		assertEquals(-11.0f, onToggleOff.pitchDeg(), 1e-5f);
+
+		// Teleport / dimension switch / camera entity change invalidates cached camera base angles
+		// so re-anchoring falls back to the new entity rotation until the next Camera.setRotation.
+		sampler.incrementContinuityEpoch();
+		CameraPose afterTeleport = sampler.reanchorToLastCameraBaseOrFallback(-90.0f, 5.0f);
+		assertEquals(-90.0f, afterTeleport.yawDeg(), 1e-5f);
+		assertEquals(5.0f, afterTeleport.pitchDeg(), 1e-5f);
 	}
 
 	@Test

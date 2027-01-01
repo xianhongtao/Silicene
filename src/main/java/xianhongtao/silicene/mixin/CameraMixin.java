@@ -43,7 +43,12 @@ public abstract class CameraMixin {
 		}
 	}
 
-	@ModifyVariable(method = "setRotation", at = @At("HEAD"), ordinal = 0, argsOnly = true)
+	@Inject(method = "setRotation", at = @At("HEAD"), order = 1000)
+	private void silicene$captureBaseRotation(float yRot, float xRot, CallbackInfo ci) {
+		Silicene.getController().onCameraSetRotation((Camera) (Object) this, yRot, xRot);
+	}
+
+	@ModifyVariable(method = "setRotation", at = @At("HEAD"), ordinal = 0, argsOnly = true, order = 1100)
 	private float silicene$applyPreRotationYaw(float yRot) {
 		ReprojectionController controller = Silicene.getController();
 		if (controller.shouldApplyPreRotation((Camera) (Object) this)) {
@@ -52,7 +57,7 @@ public abstract class CameraMixin {
 		return yRot;
 	}
 
-	@ModifyVariable(method = "setRotation", at = @At("HEAD"), ordinal = 1, argsOnly = true)
+	@ModifyVariable(method = "setRotation", at = @At("HEAD"), ordinal = 1, argsOnly = true, order = 1100)
 	private float silicene$applyPreRotationPitch(float xRot) {
 		ReprojectionController controller = Silicene.getController();
 		if (controller.shouldApplyPreRotation((Camera) (Object) this)) {

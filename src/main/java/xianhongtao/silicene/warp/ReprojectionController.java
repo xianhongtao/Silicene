@@ -79,6 +79,7 @@ public final class ReprojectionController {
 
 	private final Matrix4f capturedLevelProjMatrix = new Matrix4f();
 	private boolean hasCapturedLevelProj;
+	private final float[] pendingCameraRawAngles = new float[2];
 
 	private int activeAsyncWriteSlot = -1;
 	private int pendingPublishSlot = -1;
@@ -121,6 +122,23 @@ public final class ReprojectionController {
 	}
 
 	// ---- Camera pre-rotation & overscan hooks ----
+
+	public void onCameraSetRotation(Camera camera, float baseYaw, float basePitch) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.gameRenderer == null || mc.gameRenderer.mainCamera() != camera) {
+			return;
+		}
+		this.lastCameraUpdateNanos = System.nanoTime();
+		this.poseSampler.recordCameraBaseAngles(baseYaw, basePitch);
+		if (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed() && this.rawMouse.isForwardingActive()) {
+			this.rawMouse.getPendingAngleDeltas(this.pendingCameraRawAngles);
+			this.poseSampler.reanchorPreservingPendingRaw(
+					baseYaw, basePitch, this.pendingCameraRawAngles[0], this.pendingCameraRawAngles[1]);
+		} else {
+			this.poseSampler.updateLatestAngles(baseYaw, basePitch);
+		}
+		this.rawMouse.onMainThreadPoseSample(baseYaw, basePitch);
+	}
 
 	public boolean shouldApplyPreRotation(Camera camera) {
 		Minecraft mc = Minecraft.getInstance();

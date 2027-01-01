@@ -3,7 +3,6 @@ package xianhongtao.silicene.mixin;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.input.MouseButtonInfo;
-import net.minecraft.client.player.LocalPlayer;
 import org.lwjgl.sdl.SDLKeyboard;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -35,8 +34,6 @@ public abstract class MouseHandlerMixin {
 	private double accumulatedDY;
 
 	@Unique private final long[] silicene$rawCounts = new long[2];
-
-	@Unique private final float[] silicene$pendingAngles = new float[2];
 
 	@Unique private boolean silicene$dispatchingRawEvent;
 
@@ -115,25 +112,6 @@ public abstract class MouseHandlerMixin {
 			} finally {
 				this.silicene$dispatchingRawEvent = false;
 			}
-		}
-	}
-
-	@Inject(method = "turnPlayer", at = @At("TAIL"))
-	private void silicene$samplePoseAfterTurn(double timeDelta, CallbackInfo ci) {
-		LocalPlayer player = this.minecraft.player;
-		if (player != null) {
-			float yaw = player.getYRot();
-			float pitch = player.getXRot();
-			RawMouseBridge rawMouse = Silicene.getController().rawMouse();
-			if (this.mouseGrabbed && rawMouse.isForwardingActive()) {
-				rawMouse.getPendingAngleDeltas(this.silicene$pendingAngles);
-				Silicene.getPoseSampler()
-						.reanchorPreservingPendingRaw(
-								yaw, pitch, this.silicene$pendingAngles[0], this.silicene$pendingAngles[1]);
-			} else {
-				Silicene.getPoseSampler().updateLatestAngles(yaw, pitch);
-			}
-			rawMouse.onMainThreadPoseSample(yaw, pitch);
 		}
 	}
 }

@@ -23,6 +23,9 @@ public final class PoseSampler {
 	private boolean hasAnchor;
 	private float anchorYawDeg;
 	private float anchorPitchDeg;
+	private boolean hasLastCameraBaseAngles;
+	private float lastCameraBaseYawDeg;
+	private float lastCameraBasePitchDeg;
 	private float rawDeltaYawDeg;
 	private float rawDeltaPitchDeg;
 	private float rollDeg;
@@ -48,6 +51,11 @@ public final class PoseSampler {
 	public long incrementContinuityEpoch() {
 		long next = this.continuityEpoch.incrementAndGet();
 		this.trajectoryBuffer.reset(next);
+		synchronized (this.lock) {
+			this.hasLastCameraBaseAngles = false;
+			this.lastCameraBaseYawDeg = 0.0f;
+			this.lastCameraBasePitchDeg = 0.0f;
+		}
 		return next;
 	}
 
@@ -145,10 +153,35 @@ public final class PoseSampler {
 	}
 
 	/**
-	 * Re-anchors the base game angles to the live player orientation after {@code MouseHandler.turnPlayer}
-	 * while preserving only the undrained raw mouse deltas that arrived after the last count drain.
-	 * This guarantees zero permanent drift between logical player facing (WASD) and async reprojection
-	 * even across {@code ignoreFirstMove} drops, teleports, or frame stutters, with zero snap-back.
+	 * Records the latest un-prerotated {@code mainCamera} orientation from {@code Camera.setRotation}.
+	 */
+	public void recordCameraBaseAngles(float yawDeg, float pitchDeg) {
+		synchronized (this.lock) {
+			this.hasLastCameraBaseAngles = true;
+			this.lastCameraBaseYawDeg = yawDeg;
+			this.lastCameraBasePitchDeg = pitchDeg;
+		}
+	}
+
+	/**
+	 * Force-reanchors the pose sampler to the most recently recorded un-prerotated {@code mainCamera}
+	 * orientation when available, falling back to the provided entity angles only when no camera
+	 * rotation has been recorded yet in the current continuity epoch.
+	 */
+	public CameraPose reanchorToLastCameraBaseOrFallback(float fallbackYawDeg, float fallbackPitchDeg) {
+		synchronized (this.lock) {
+			float targetYaw = this.hasLastCameraBaseAngles ? this.lastCameraBaseYawDeg : fallbackYawDeg;
+			float targetPitch = this.hasLastCameraBaseAngles ? this.lastCameraBasePitchDeg : fallbackPitchDeg;
+			return updateFromGameAnglesLocked(targetYaw, targetPitch, true);
+		}
+	}
+
+	/**
+	 * Re-anchors the base game angles to the live {@code mainCamera} orientation in
+	 * {@code Camera.setRotation} (before pre-rotation) while preserving only the undrained raw mouse
+	 * deltas that arrived after the last count drain. This keeps decoupled free-camera mods aligned
+	 * with the rendered world frame and guarantees zero permanent drift even across
+	 * {@code ignoreFirstMove} drops, teleports, or frame stutters, with zero snap-back.
 	 */
 	public CameraPose reanchorPreservingPendingRaw(
 			float gameYawDeg, float gamePitchDeg, float pendingRawYawDeg, float pendingRawPitchDeg) {
@@ -176,27 +209,31 @@ public final class PoseSampler {
 	 */
 	public CameraPose updateFromGameAngles(float yawDeg, float pitchDeg, boolean forceReanchor) {
 		synchronized (this.lock) {
-			if (this.rawInputActive && !forceReanchor && this.hasAnchor) {
-				float currentYaw = this.anchorYawDeg + this.rawDeltaYawDeg;
-				float currentPitch = this.anchorPitchDeg + this.rawDeltaPitchDeg;
-				float yawDiff = Math.abs(CameraPreRotation.wrapDegrees(yawDeg - currentYaw));
-				float pitchDiff = Math.abs(pitchDeg - currentPitch);
-				if (yawDiff <= TELEPORT_REANCHOR_THRESHOLD_DEG && pitchDiff <= TELEPORT_REANCHOR_THRESHOLD_DEG) {
-					return this.latestPose.get();
-				}
-			}
-			long now = System.nanoTime();
-			long seq = this.sequence.incrementAndGet();
-			long epoch = this.continuityEpoch.get();
-			this.hasAnchor = true;
-			this.anchorYawDeg = yawDeg;
-			this.anchorPitchDeg = pitchDeg;
-			this.rawDeltaYawDeg = 0.0f;
-			this.rawDeltaPitchDeg = 0.0f;
-			CameraPose pose = buildPoseLocked(yawDeg, pitchDeg, now, seq, epoch);
-			this.latestPose.set(pose);
-			return pose;
+			return updateFromGameAnglesLocked(yawDeg, pitchDeg, forceReanchor);
 		}
+	}
+
+	private CameraPose updateFromGameAnglesLocked(float yawDeg, float pitchDeg, boolean forceReanchor) {
+		if (this.rawInputActive && !forceReanchor && this.hasAnchor) {
+			float currentYaw = this.anchorYawDeg + this.rawDeltaYawDeg;
+			float currentPitch = this.anchorPitchDeg + this.rawDeltaPitchDeg;
+			float yawDiff = Math.abs(CameraPreRotation.wrapDegrees(yawDeg - currentYaw));
+			float pitchDiff = Math.abs(pitchDeg - currentPitch);
+			if (yawDiff <= TELEPORT_REANCHOR_THRESHOLD_DEG && pitchDiff <= TELEPORT_REANCHOR_THRESHOLD_DEG) {
+				return this.latestPose.get();
+			}
+		}
+		long now = System.nanoTime();
+		long seq = this.sequence.incrementAndGet();
+		long epoch = this.continuityEpoch.get();
+		this.hasAnchor = true;
+		this.anchorYawDeg = yawDeg;
+		this.anchorPitchDeg = pitchDeg;
+		this.rawDeltaYawDeg = 0.0f;
+		this.rawDeltaPitchDeg = 0.0f;
+		CameraPose pose = buildPoseLocked(yawDeg, pitchDeg, now, seq, epoch);
+		this.latestPose.set(pose);
+		return pose;
 	}
 
 	public CameraPose addRawMouseAngleDelta(float dYawDeg, float dPitchDeg) {
@@ -295,6 +332,9 @@ public final class PoseSampler {
 			this.hasAnchor = false;
 			this.anchorYawDeg = 0.0f;
 			this.anchorPitchDeg = 0.0f;
+			this.hasLastCameraBaseAngles = false;
+			this.lastCameraBaseYawDeg = 0.0f;
+			this.lastCameraBasePitchDeg = 0.0f;
 			this.rawDeltaYawDeg = 0.0f;
 			this.rawDeltaPitchDeg = 0.0f;
 			this.posX = 0.0;
