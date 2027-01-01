@@ -30,6 +30,7 @@ public final class HandMaskDilatePipeline {
 	private static final String SHADER_RESOURCE = "assets/silicene/shaders/capture_depth_mask.comp";
 	private static final int PUSH_CONSTANT_SIZE = 20;
 	private static final int WORKGROUP_SIZE = 16;
+	private static final int RING_SLOTS = 4;
 	private static final float DEFAULT_EPSILON = 1.0e-5f;
 
 	public static final int MODE_IRIS = 0;
@@ -43,7 +44,10 @@ public final class HandMaskDilatePipeline {
 	private long pipelineLayout;
 	private long pipeline;
 	private long descriptorPool;
-	private long descriptorSet;
+	private final long[] depthCopySets = new long[RING_SLOTS];
+	private final long[] maskGenSets = new long[RING_SLOTS];
+	private int depthCopyRingIdx;
+	private int maskGenRingIdx;
 
 	public boolean isInitialized() {
 		return this.pipeline != 0L;
@@ -137,28 +141,38 @@ public final class HandMaskDilatePipeline {
 					"vkCreateComputePipelines");
 			this.pipeline = pPipeline.get(0);
 
+			int totalSets = RING_SLOTS * 2;
 			VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(2, stack);
 			poolSizes
 					.get(0)
 					.type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-					.descriptorCount(2);
-			poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(2);
+					.descriptorCount(totalSets * 2);
+			poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(totalSets * 2);
 
 			VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
 					.sType$Default()
-					.maxSets(1)
+					.maxSets(totalSets)
 					.pPoolSizes(poolSizes);
 			LongBuffer pPool = stack.mallocLong(1);
 			checkVk(VK10.vkCreateDescriptorPool(device.vkDevice(), poolInfo, null, pPool), "vkCreateDescriptorPool");
 			this.descriptorPool = pPool.get(0);
 
+			LongBuffer layouts = stack.mallocLong(totalSets);
+			for (int i = 0; i < totalSets; i++) {
+				layouts.put(i, this.descriptorSetLayout);
+			}
 			VkDescriptorSetAllocateInfo allocInfo = VkDescriptorSetAllocateInfo.calloc(stack)
 					.sType$Default()
 					.descriptorPool(this.descriptorPool)
-					.pSetLayouts(stack.longs(this.descriptorSetLayout));
-			LongBuffer pSet = stack.mallocLong(1);
-			checkVk(VK10.vkAllocateDescriptorSets(device.vkDevice(), allocInfo, pSet), "vkAllocateDescriptorSets");
-			this.descriptorSet = pSet.get(0);
+					.pSetLayouts(layouts);
+			LongBuffer pSets = stack.mallocLong(totalSets);
+			checkVk(VK10.vkAllocateDescriptorSets(device.vkDevice(), allocInfo, pSets), "vkAllocateDescriptorSets");
+			for (int i = 0; i < RING_SLOTS; i++) {
+				this.depthCopySets[i] = pSets.get(i);
+				this.maskGenSets[i] = pSets.get(RING_SLOTS + i);
+			}
+			this.depthCopyRingIdx = 0;
+			this.maskGenRingIdx = 0;
 		}
 	}
 
@@ -183,6 +197,17 @@ public final class HandMaskDilatePipeline {
 			return;
 		}
 		int clampedRadius = Math.max(0, Math.min(4, radius));
+		// Use separate ring-buffered descriptor sets for depth copy vs mask generation so neither
+		// intra-frame Vanilla dispatches nor frames-in-flight ever mutate a pending descriptor set
+		// (VUID-vkUpdateDescriptorSets-None-03047).
+		long targetSet;
+		if (mode == MODE_VANILLA_DEPTH_ONLY) {
+			targetSet = this.depthCopySets[this.depthCopyRingIdx];
+			this.depthCopyRingIdx = (this.depthCopyRingIdx + 1) % RING_SLOTS;
+		} else {
+			targetSet = this.maskGenSets[this.maskGenRingIdx];
+			this.maskGenRingIdx = (this.maskGenRingIdx + 1) % RING_SLOTS;
+		}
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkDescriptorImageInfo.Buffer dAInfo = VkDescriptorImageInfo.calloc(1, stack)
@@ -203,28 +228,28 @@ public final class HandMaskDilatePipeline {
 			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(4, stack);
 			writes.get(0)
 					.sType$Default()
-					.dstSet(this.descriptorSet)
+					.dstSet(targetSet)
 					.dstBinding(0)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(1)
 					.pImageInfo(dAInfo);
 			writes.get(1)
 					.sType$Default()
-					.dstSet(this.descriptorSet)
+					.dstSet(targetSet)
 					.dstBinding(1)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(1)
 					.pImageInfo(dBInfo);
 			writes.get(2)
 					.sType$Default()
-					.dstSet(this.descriptorSet)
+					.dstSet(targetSet)
 					.dstBinding(2)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
 					.descriptorCount(1)
 					.pImageInfo(depthOutInfo);
 			writes.get(3)
 					.sType$Default()
-					.dstSet(this.descriptorSet)
+					.dstSet(targetSet)
 					.dstBinding(3)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
 					.descriptorCount(1)
@@ -235,12 +260,7 @@ public final class HandMaskDilatePipeline {
 
 			VK10.vkCmdBindPipeline(cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.pipeline);
 			VK10.vkCmdBindDescriptorSets(
-					cmdBuf,
-					VK10.VK_PIPELINE_BIND_POINT_COMPUTE,
-					this.pipelineLayout,
-					0,
-					stack.longs(this.descriptorSet),
-					null);
+					cmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, this.pipelineLayout, 0, stack.longs(targetSet), null);
 
 			ByteBuffer pushBuf = stack.malloc(PUSH_CONSTANT_SIZE);
 			pushBuf.putInt(0, width);
@@ -282,7 +302,12 @@ public final class HandMaskDilatePipeline {
 			}
 		}
 		this.descriptorPool = 0L;
-		this.descriptorSet = 0L;
+		for (int i = 0; i < RING_SLOTS; i++) {
+			this.depthCopySets[i] = 0L;
+			this.maskGenSets[i] = 0L;
+		}
+		this.depthCopyRingIdx = 0;
+		this.maskGenRingIdx = 0;
 		this.pipeline = 0L;
 		this.pipelineLayout = 0L;
 		this.descriptorSetLayout = 0L;
