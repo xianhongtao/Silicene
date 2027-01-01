@@ -176,13 +176,18 @@ public final class CameraTracker {
 			camEntity = mc.player;
 		}
 		if (camEntity != null) {
-			Vec3 eyePos = camEntity.getEyePosition();
 			Camera camera = mc.gameRenderer.mainCamera();
+			boolean useCameraEyeHeight = camera != null && camera.isInitialized() && camera.entity() == camEntity;
+			double eyeX = camEntity.getX();
+			double eyeY = useCameraEyeHeight
+					? camEntity.getY() + ((CameraAccessor) camera).silicene$getEyeHeight()
+					: camEntity.getEyePosition().y;
+			double eyeZ = camEntity.getZ();
 			float tickFov = (camera != null && camera.isInitialized())
 					? ((CameraAccessor) camera).silicene$calculateFov(1.0f)
 					: 0.0f;
 			CameraEffects tickEffects = sampleTickCameraEffects(mc, camEntity);
-			this.poseSampler.recordTickPosition(eyePos.x, eyePos.y, eyePos.z, tickFov, tickEffects, System.nanoTime());
+			this.poseSampler.recordTickPosition(eyeX, eyeY, eyeZ, tickFov, tickEffects, System.nanoTime());
 		}
 	}
 
