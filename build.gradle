@@ -50,6 +50,18 @@ test {
 	useJUnitPlatform()
 }
 
+loom {
+	runs {
+		client {
+			System.properties.each { k, v ->
+				if (k.toString().startsWith('silicene.')) {
+					vmArg "-D${k}=${v}"
+				}
+			}
+		}
+	}
+}
+
 spotless {
 	encoding 'UTF-8'
 	lineEndings 'UNIX'
