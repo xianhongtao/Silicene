@@ -29,6 +29,7 @@ import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
+import xianhongtao.silicene.camera.CameraEffects;
 import xianhongtao.silicene.camera.CameraPose;
 import xianhongtao.silicene.warp.FrameMailbox;
 
@@ -408,8 +409,14 @@ public final class Reprojection6DofPipeline {
 		Matrix4fc srcProj = renderPose.projMatrix();
 		CameraPose.computePreservedTargetViewRotation(
 				renderPose, presentPose, this.srcViewRotScratch, this.dstViewRotScratch);
+		float fovZoom = computeFovZoomScale(renderPose, presentPose);
 		CameraPose.computeNominalProjection(
-				srcProj, currentSlot.overscanScaleX, currentSlot.overscanScaleY, this.dstProjScratch);
+				srcProj,
+				currentSlot.overscanScaleX * fovZoom,
+				currentSlot.overscanScaleY * fovZoom,
+				this.dstProjScratch);
+		applyRelativeCameraEffects(
+				renderPose, presentPose, this.srcViewRotScratch, this.dstViewRotScratch, this.dstProjScratch);
 
 		srcProj.mul(this.srcViewRotScratch, this.srcViewProjScratch);
 		this.srcViewProjScratch.invert(this.srcInvViewProjScratch);
@@ -1122,6 +1129,71 @@ public final class Reprojection6DofPipeline {
 				VK10.vkCreateComputePipelines(device.vkDevice(), VK10.VK_NULL_HANDLE, pipeInfo, null, pPipeline),
 				"vkCreateComputePipelines");
 		return pPipeline.get(0);
+	}
+
+	/**
+	 * Replaces the world frame's {@code bobHurt}/{@code bobView}/{@code nausea}/{@code portal}
+	 * matrices with the 180Hz interpolated target effects. Automatically handles both Vanilla
+	 * (where bob is baked into {@code srcProj}) and Iris (where bob is baked into {@code srcViewRot}).
+	 */
+	private static void applyRelativeCameraEffects(
+			CameraPose renderPose, CameraPose presentPose, Matrix4f srcViewRot, Matrix4f dstViewRot, Matrix4f dstProj) {
+		CameraEffects srcFx = renderPose.effects();
+		CameraEffects dstFx = presentPose.effects();
+		if (!srcFx.isActive() && !dstFx.isActive()) {
+			return;
+		}
+		// Detect whether srcViewRot already carries a local view-space transform (Iris bobView/bobHurt).
+		Matrix4f srcEulerT =
+				renderPose.computeEulerWorldViewRotationMatrix(new Matrix4f()).transpose();
+		Matrix4f viewLocal = srcViewRot.mul(srcEulerT, new Matrix4f());
+		boolean bobInView = !isApproximatelyIdentity(viewLocal);
+
+		if (bobInView) {
+			// Iris path: bob lives in viewRot, nausea/portal distortion lives in proj.
+			Matrix4f srcBobInv = srcFx.computeBobMatrix(true, new Matrix4f()).invert();
+			Matrix4f dstBob = dstFx.computeBobMatrix(true, new Matrix4f());
+			Matrix4f deltaBob = dstBob.mul(srcBobInv, new Matrix4f());
+			deltaBob.mul(dstViewRot, dstViewRot);
+
+			if (srcFx.distortionStrength() > 1.0e-5f || dstFx.distortionStrength() > 1.0e-5f) {
+				Matrix4f srcDistInv =
+						srcFx.computeDistortionMatrix(new Matrix4f()).invert();
+				Matrix4f dstDist = dstFx.computeDistortionMatrix(new Matrix4f());
+				dstProj.mul(srcDistInv).mul(dstDist);
+			}
+		} else {
+			// Vanilla path: bobHurt * bobView * nausea are all right-multiplied into proj.
+			Matrix4f srcCombinedInv =
+					srcFx.computeCombinedMatrix(true, new Matrix4f()).invert();
+			Matrix4f dstCombined = dstFx.computeCombinedMatrix(true, new Matrix4f());
+			dstProj.mul(srcCombinedInv).mul(dstCombined);
+		}
+	}
+
+	private static boolean isApproximatelyIdentity(Matrix4f m) {
+		float err = Math.abs(m.m00() - 1.0f)
+				+ Math.abs(m.m11() - 1.0f)
+				+ Math.abs(m.m22() - 1.0f)
+				+ Math.abs(m.m01())
+				+ Math.abs(m.m02())
+				+ Math.abs(m.m10())
+				+ Math.abs(m.m12())
+				+ Math.abs(m.m20())
+				+ Math.abs(m.m21())
+				+ Math.abs(m.m30())
+				+ Math.abs(m.m31())
+				+ Math.abs(m.m32());
+		return err < 1.0e-4f;
+	}
+
+	private static float computeFovZoomScale(CameraPose renderPose, CameraPose presentPose) {
+		float srcTan = renderPose.tanHalfFovY();
+		float dstTan = presentPose.tanHalfFovY();
+		if (srcTan <= 1.0e-4f || dstTan <= 1.0e-4f) {
+			return 1.0f;
+		}
+		return Math.max(0.5f, Math.min(2.0f, srcTan / dstTan));
 	}
 
 	private static float wrapAngleDeltaDeg(float deltaDeg) {

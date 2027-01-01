@@ -10,7 +10,8 @@ layout(set = 0, binding = 4) uniform usampler2D uHandMask;
 
 layout(push_constant, std430) uniform PushConstants {
     mat4 uRelRot;
-    vec2 uTanHalfFov;
+    vec2 uSrcTanHalfFov;
+    vec2 uTargetTanHalfFov;
     vec2 uOverscanScale;
     ivec2 uOutputSize;
     ivec2 uCropOffset;
@@ -126,17 +127,17 @@ void main() {
         vec2 uv = (vec2(px) + 0.5) / vec2(pc.uOutputSize);
         vec2 ndc = uv * 2.0 - 1.0;
 
-        // Target camera ray in right-handed view space (-Z forward, +Y up, +X right).
+        // Target camera ray in right-handed view space (-Z forward, +Y up, +X right) using live interpolated FOV.
         // RenderPearl offscreen textures are Y-up (px.y = 0 at bottom, ndc.y = -1 at bottom).
-        vec3 rayTarget = vec3(ndc.x * pc.uTanHalfFov.x, ndc.y * pc.uTanHalfFov.y, -1.0);
+        vec3 rayTarget = vec3(ndc.x * pc.uTargetTanHalfFov.x, ndc.y * pc.uTargetTanHalfFov.y, -1.0);
         // Transform into captured world frame camera space (Kim et al., HPG 2020 rotational model).
         vec3 rayWorld = (pc.uRelRot * vec4(rayTarget, 0.0)).xyz;
 
         if (rayWorld.z < -1e-5) {
             float invNegZ = 1.0 / (-rayWorld.z);
             vec2 srcNdc = vec2(
-                (rayWorld.x * invNegZ) / pc.uTanHalfFov.x,
-                (rayWorld.y * invNegZ) / pc.uTanHalfFov.y
+                (rayWorld.x * invNegZ) / pc.uSrcTanHalfFov.x,
+                (rayWorld.y * invNegZ) / pc.uSrcTanHalfFov.y
             );
             vec2 worldSize = vec2(textureSize(uWorldColor, 0));
             vec2 srcUv = clamp(

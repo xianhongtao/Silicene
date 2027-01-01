@@ -27,7 +27,7 @@ import java.nio.LongBuffer;
 
 public final class ReprojectionComputePipeline {
 	private static final String SHADER_RESOURCE = "assets/silicene/shaders/reproject_3dof.comp";
-	private static final int PUSH_CONSTANT_SIZE = 100;
+	private static final int PUSH_CONSTANT_SIZE = 108;
 	private static final int WORKGROUP_SIZE = 16;
 
 	public static final int FLAG_HUD_OVERLAY = 1;
@@ -420,23 +420,27 @@ public final class ReprojectionComputePipeline {
 					stack.longs(this.descriptorSet),
 					null);
 
-			CameraPose.computeRelativeRotation4f(renderPose, presentPose, this.relRotScratch);
+			CameraPose.computeRelativeRotationWithEffects4f(renderPose, presentPose, this.relRotScratch);
 			ByteBuffer pushBuf = stack.malloc(PUSH_CONSTANT_SIZE);
 			this.relRotScratch.get(0, pushBuf);
-			// Use the captured world frame's FOV and aspect so inverse projection matches the rendered image.
+			// Separate source FOV (captured world frame) and live target FOV (180Hz smooth sprint/speed/bow zoom).
+			float dstTanY = presentPose.tanHalfFovY();
+			float dstTanX = dstTanY * renderPose.aspect();
 			pushBuf.putFloat(64, renderPose.tanHalfFovX());
 			pushBuf.putFloat(68, renderPose.tanHalfFovY());
-			pushBuf.putFloat(72, overscanScaleX);
-			pushBuf.putFloat(76, overscanScaleY);
-			pushBuf.putInt(80, outputWidth);
-			pushBuf.putInt(84, outputHeight);
-			pushBuf.putInt(88, cropOffsetX);
-			pushBuf.putInt(92, cropOffsetY);
+			pushBuf.putFloat(72, dstTanX);
+			pushBuf.putFloat(76, dstTanY);
+			pushBuf.putFloat(80, overscanScaleX);
+			pushBuf.putFloat(84, overscanScaleY);
+			pushBuf.putInt(88, outputWidth);
+			pushBuf.putInt(92, outputHeight);
+			pushBuf.putInt(96, cropOffsetX);
+			pushBuf.putInt(100, cropOffsetY);
 			int flags = (hasHud ? FLAG_HUD_OVERLAY : 0)
 					| (hasHand ? FLAG_HAND_OVERLAY : 0)
 					| (hasHandMask ? FLAG_HAND_MASK : 0)
 					| extraFlags;
-			pushBuf.putInt(96, flags);
+			pushBuf.putInt(104, flags);
 			pushBuf.position(0).limit(PUSH_CONSTANT_SIZE);
 
 			VK10.vkCmdPushConstants(cmdBuf, this.pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);

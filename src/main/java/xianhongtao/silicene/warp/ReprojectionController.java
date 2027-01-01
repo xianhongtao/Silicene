@@ -12,20 +12,31 @@ import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.WindowRenderState;
+import net.minecraft.client.renderer.state.level.CameraEntityRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.client.renderer.state.level.PlayerRenderState;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import xianhongtao.silicene.Silicene;
+import xianhongtao.silicene.camera.CameraEffects;
 import xianhongtao.silicene.camera.CameraPose;
 import xianhongtao.silicene.camera.CameraPreRotation;
 import xianhongtao.silicene.camera.PoseSampler;
 import xianhongtao.silicene.camera.RawMouseBridge;
 import xianhongtao.silicene.config.SiliceneConfig;
+import xianhongtao.silicene.mixin.accessor.CameraAccessor;
 import xianhongtao.silicene.state.ReprojectionLifecycleManager;
 import xianhongtao.silicene.state.ResetReason;
 import xianhongtao.silicene.vulkan.HandMaskDilatePipeline;
@@ -218,13 +229,18 @@ public final class ReprojectionController {
 				|| !mc.options.getCameraType().isFirstPerson()) {
 			return;
 		}
-		net.minecraft.world.entity.Entity camEntity = mc.getCameraEntity();
+		Entity camEntity = mc.getCameraEntity();
 		if (camEntity == null) {
 			camEntity = mc.player;
 		}
 		if (camEntity != null) {
 			Vec3 eyePos = camEntity.getEyePosition();
-			this.poseSampler.recordTickPosition(eyePos.x, eyePos.y, eyePos.z, System.nanoTime());
+			Camera camera = mc.gameRenderer.mainCamera();
+			float tickFov = (camera != null && camera.isInitialized())
+					? ((CameraAccessor) camera).silicene$calculateFov(1.0f)
+					: 0.0f;
+			CameraEffects tickEffects = sampleTickCameraEffects(mc, camEntity);
+			this.poseSampler.recordTickPosition(eyePos.x, eyePos.y, eyePos.z, tickFov, tickEffects, System.nanoTime());
 		}
 	}
 
@@ -711,6 +727,8 @@ public final class ReprojectionController {
 				? this.capturedLevelProjMatrix
 				: ((cameraState != null && cameraState.initialized) ? cameraState.projectionMatrix : null);
 
+		CameraEffects renderEffects = extractRenderCameraEffects(renderer);
+
 		return new CameraPose(
 				renderYaw,
 				renderPitch,
@@ -724,7 +742,100 @@ public final class ReprojectionController {
 				pos.z,
 				viewRot,
 				proj,
-				this.poseSampler.getContinuityEpoch());
+				this.poseSampler.getContinuityEpoch(),
+				renderEffects);
+	}
+
+	private static CameraEffects sampleTickCameraEffects(Minecraft mc, Entity camEntity) {
+		boolean bobViewEnabled = Boolean.TRUE.equals(mc.options.bobView().get());
+		float damageTilt = mc.options.damageTiltStrength().get().floatValue();
+		float screenEffectScale = mc.options.screenEffectScale().get().floatValue();
+
+		float walkDist = 0.0f;
+		float bob = 0.0f;
+		if (camEntity instanceof AbstractClientPlayer clientPlayer) {
+			walkDist = clientPlayer.avatarState().getBackwardsInterpolatedWalkDistance(1.0f);
+			bob = clientPlayer.avatarState().getInterpolatedBob(1.0f);
+		}
+
+		float hurtTime = 0.0f;
+		int hurtDuration = 0;
+		float hurtDir = 0.0f;
+		boolean isDeadOrDying = false;
+		float deathTime = 0.0f;
+		if (camEntity instanceof LivingEntity living) {
+			hurtTime = Math.max(0.0f, (float) living.hurtTime);
+			hurtDuration = living.hurtDuration;
+			hurtDir = living.getHurtDir();
+			isDeadOrDying = living.isDeadOrDying();
+			deathTime = living.deathTime;
+		}
+
+		float distortionStrength = 0.0f;
+		float spinAngleDeg = 0.0f;
+		LocalPlayer localPlayer = mc.player;
+		if (localPlayer != null) {
+			float portal = localPlayer.portalEffectIntensity;
+			float nausea = localPlayer.getEffectBlendFactor(MobEffects.NAUSEA, 1.0f);
+			distortionStrength = Math.max(portal, nausea) * screenEffectScale * screenEffectScale;
+			spinAngleDeg = localPlayer.getSpinningEffectAngle(1.0f);
+		}
+
+		return new CameraEffects(
+				bobViewEnabled,
+				walkDist,
+				bob,
+				hurtTime,
+				hurtDuration,
+				hurtDir,
+				damageTilt,
+				isDeadOrDying,
+				deathTime,
+				distortionStrength,
+				spinAngleDeg);
+	}
+
+	private static CameraEffects extractRenderCameraEffects(GameRenderer renderer) {
+		LevelRenderState levelState = renderer.gameRenderState().levelRenderState;
+		OptionsRenderState opts = renderer.gameRenderState().optionsRenderState;
+		if (levelState == null || opts == null) {
+			return CameraEffects.NONE;
+		}
+		CameraEntityRenderState ent =
+				(levelState.cameraRenderState != null) ? levelState.cameraRenderState.entityRenderState : null;
+		PlayerRenderState playerState = levelState.playerRenderState;
+
+		boolean bobViewEnabled = opts.bobView && ent != null && ent.isPlayer;
+		float walkDist = (ent != null) ? ent.backwardsInterpolatedWalkDistance : 0.0f;
+		float bob = (ent != null) ? ent.bob : 0.0f;
+		float hurtTime = (ent != null && ent.isLiving) ? Math.max(0.0f, ent.hurtTime) : 0.0f;
+		int hurtDuration = (ent != null && ent.isLiving) ? ent.hurtDuration : 0;
+		float hurtDir = (ent != null && ent.isLiving) ? ent.hurtDir : 0.0f;
+		boolean isDeadOrDying = ent != null && ent.isLiving && ent.isDeadOrDying;
+		float deathTime = (ent != null && ent.isLiving) ? ent.deathTime : 0.0f;
+
+		float screenScale = opts.screenEffectScale;
+		float distortionStrength = 0.0f;
+		float spinAngleDeg = 0.0f;
+		if (playerState != null) {
+			distortionStrength = Math.max(playerState.portalEffectIntensity, playerState.nauseaEffectIntensity)
+					* screenScale
+					* screenScale;
+			spinAngleDeg = playerState.spinningEffectAngle;
+		}
+
+		return new CameraEffects(
+				bobViewEnabled,
+				walkDist,
+				bob,
+				hurtTime,
+				hurtDuration,
+				hurtDir,
+				(float) opts.damageTiltStrength,
+				isDeadOrDying,
+				deathTime,
+				distortionStrength,
+				spinAngleDeg);
 	}
 
 	private boolean tryCopyWorldToMailbox(

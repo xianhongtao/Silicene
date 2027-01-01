@@ -19,7 +19,8 @@ public record CameraPose(
 		double posZ,
 		Matrix4fc viewRotMatrix,
 		Matrix4fc projMatrix,
-		long continuityEpoch) {
+		long continuityEpoch,
+		CameraEffects effects) {
 
 	public CameraPose(
 			float yawDeg,
@@ -29,12 +30,58 @@ public record CameraPose(
 			float aspect,
 			long timestampNanos,
 			long sequence) {
-		this(yawDeg, pitchDeg, rollDeg, fovYDeg, aspect, timestampNanos, sequence, 0.0, 0.0, 0.0, null, null, 0L);
+		this(
+				yawDeg,
+				pitchDeg,
+				rollDeg,
+				fovYDeg,
+				aspect,
+				timestampNanos,
+				sequence,
+				0.0,
+				0.0,
+				0.0,
+				null,
+				null,
+				0L,
+				CameraEffects.NONE);
+	}
+
+	public CameraPose(
+			float yawDeg,
+			float pitchDeg,
+			float rollDeg,
+			float fovYDeg,
+			float aspect,
+			long timestampNanos,
+			long sequence,
+			double posX,
+			double posY,
+			double posZ,
+			Matrix4fc viewRotMatrix,
+			Matrix4fc projMatrix,
+			long continuityEpoch) {
+		this(
+				yawDeg,
+				pitchDeg,
+				rollDeg,
+				fovYDeg,
+				aspect,
+				timestampNanos,
+				sequence,
+				posX,
+				posY,
+				posZ,
+				viewRotMatrix,
+				projMatrix,
+				continuityEpoch,
+				CameraEffects.NONE);
 	}
 
 	public CameraPose {
 		viewRotMatrix = viewRotMatrix != null ? new Matrix4f(viewRotMatrix) : null;
 		projMatrix = projMatrix != null ? new Matrix4f(projMatrix) : null;
+		effects = effects != null ? effects : CameraEffects.NONE;
 	}
 
 	public boolean has6DofMatrices() {
@@ -121,6 +168,24 @@ public record CameraPose(
 	public static Matrix4f computeRelativeRotation4f(CameraPose renderPose, CameraPose targetPose, Matrix4f dest) {
 		Matrix3f rel3 = computeRelativeRotation(renderPose, targetPose, new Matrix3f());
 		return dest.identity().set3x3(rel3);
+	}
+
+	/**
+	 * Computes the 3DoF ray transform {@code E_src * R_rel * E_dst^-1} incorporating 180Hz interpolated
+	 * rotational view bobbing, damage tilt, and nausea/portal distortion.
+	 */
+	public static Matrix4f computeRelativeRotationWithEffects4f(
+			CameraPose renderPose, CameraPose targetPose, Matrix4f dest) {
+		computeRelativeRotation4f(renderPose, targetPose, dest);
+		CameraEffects srcFx = renderPose.effects();
+		CameraEffects dstFx = targetPose.effects();
+		if (!srcFx.isActive() && !dstFx.isActive()) {
+			return dest;
+		}
+		Matrix4f eSrc = srcFx.computeCombinedMatrix(false, new Matrix4f());
+		Matrix4f eDstInv = dstFx.computeCombinedMatrix(false, new Matrix4f()).invert();
+		eSrc.mul(dest, dest);
+		return dest.mul(eDstInv);
 	}
 
 	public float tanHalfFovY() {

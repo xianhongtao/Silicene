@@ -128,4 +128,60 @@ final class TickTrajectoryBufferTest {
 		CameraPose resumed = sampler.samplePresentPose(t0 + 3L * TICK_NS + 20_000_000L);
 		assertTrue(resumed.posX() >= 500.0 && resumed.posX() <= 502.0);
 	}
+
+	@Test
+	void interpolatesFovSmoothlyAcrossSprintTicks() {
+		PoseSampler sampler = new PoseSampler();
+		sampler.updateLatestPose(0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f);
+		long t0 = 1_000_000_000L;
+
+		// Simulate sprint FOV ramp from 70 deg -> 80 deg over 2 ticks.
+		sampler.recordTickPosition(0.0, 64.0, 0.0, 70.0f, t0);
+		sampler.recordTickPosition(1.0, 64.0, 0.0, 80.0f, t0 + TICK_NS);
+
+		CameraPose mid = sampler.samplePresentPose(t0 + TICK_NS + 25_000_000L);
+		assertTrue(
+				mid.fovYDeg() > 73.0f && mid.fovYDeg() < 77.0f,
+				"Expected smoothly interpolated mid-tick FOV ~75 deg, got " + mid.fovYDeg());
+
+		CameraPose clampedEnd = sampler.samplePresentPose(t0 + 3L * TICK_NS);
+		assertEquals(80.0f, clampedEnd.fovYDeg(), 1e-3f);
+	}
+
+	@Test
+	void interpolatesBobHurtAndNauseaEffectsAndMatchesIdentityWhenUnchanged() {
+		PoseSampler sampler = new PoseSampler();
+		sampler.updateLatestPose(0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f);
+		long t0 = 1_000_000_000L;
+
+		CameraEffects fx0 = new CameraEffects(true, 1.0f, 0.08f, 8.0f, 10, 45.0f, 1.0f, false, 0.0f, 0.4f, 10.0f);
+		CameraEffects fx1 = new CameraEffects(true, 1.4f, 0.10f, 7.0f, 10, 45.0f, 1.0f, false, 0.0f, 0.8f, 30.0f);
+		sampler.recordTickPosition(0.0, 64.0, 0.0, 70.0f, fx0, t0);
+		sampler.recordTickPosition(1.0, 64.0, 0.0, 70.0f, fx1, t0 + TICK_NS);
+
+		CameraPose mid = sampler.samplePresentPose(t0 + TICK_NS + 25_000_000L);
+		CameraEffects midFx = mid.effects();
+		assertTrue(midFx.isActive());
+		assertTrue(midFx.walkDist() > 1.1f && midFx.walkDist() < 1.3f);
+		assertTrue(midFx.hurtTime() > 7.2f && midFx.hurtTime() < 7.8f);
+		assertTrue(midFx.distortionStrength() > 0.5f && midFx.distortionStrength() < 0.7f);
+		assertTrue(midFx.spinAngleDeg() > 15.0f && midFx.spinAngleDeg() < 25.0f);
+
+		// Identical render & present effects must cancel to exact identity in 3DoF relative rotation.
+		CameraPose same =
+				new CameraPose(0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L, 0.0, 0.0, 0.0, null, null, 1L, fx1);
+		org.joml.Matrix4f relSame =
+				CameraPose.computeRelativeRotationWithEffects4f(same, same, new org.joml.Matrix4f());
+		assertEquals(1.0f, relSame.m00(), 1e-4f);
+		assertEquals(1.0f, relSame.m11(), 1e-4f);
+		assertEquals(1.0f, relSame.m22(), 1e-4f);
+		assertEquals(0.0f, relSame.m01(), 1e-4f);
+
+		// Non-zero nausea distortion delta must produce a non-identity 3DoF warp matrix.
+		CameraPose nonePose = new CameraPose(
+				0.0f, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 1L, 1L, 0.0, 0.0, 0.0, null, null, 1L, CameraEffects.NONE);
+		org.joml.Matrix4f relNausea =
+				CameraPose.computeRelativeRotationWithEffects4f(nonePose, same, new org.joml.Matrix4f());
+		assertTrue(Math.abs(relNausea.m00() - 1.0f) > 0.01f || Math.abs(relNausea.m01()) > 0.01f);
+	}
 }

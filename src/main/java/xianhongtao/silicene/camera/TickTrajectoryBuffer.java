@@ -25,10 +25,12 @@ public final class TickTrajectoryBuffer {
 	private static final double JITTER_DECAY_PER_TICK = 0.90;
 	private static final double ENVELOPE_RELAX_ALPHA = 0.12;
 
-	public record Keyframe(double x, double y, double z, long tickSeq, long timestampNanos) {}
+	public record Keyframe(
+			double x, double y, double z, float fovYDeg, CameraEffects effects, long tickSeq, long timestampNanos) {}
 
-	public record Sample(double x, double y, double z, double playheadU, boolean valid) {
-		public static final Sample INVALID = new Sample(0.0, 0.0, 0.0, 0.0, false);
+	public record Sample(
+			double x, double y, double z, float fovYDeg, CameraEffects effects, double playheadU, boolean valid) {
+		public static final Sample INVALID = new Sample(0.0, 0.0, 0.0, 0.0f, CameraEffects.NONE, 0.0, false);
 	}
 
 	private record Snapshot(Keyframe[] frames, long epoch, long effectiveTickNanos, long jitterDelayNanos) {}
@@ -61,6 +63,21 @@ public final class TickTrajectoryBuffer {
 	 * Records a post-collision camera coordinate at the completion of a game tick.
 	 */
 	public synchronized void recordTick(double x, double y, double z, long timestampNanos, long epoch) {
+		recordTick(x, y, z, 0.0f, CameraEffects.NONE, timestampNanos, epoch);
+	}
+
+	/**
+	 * Records a post-collision camera coordinate and end-of-tick vertical FOV at the completion of a game tick.
+	 */
+	public synchronized void recordTick(double x, double y, double z, float fovYDeg, long timestampNanos, long epoch) {
+		recordTick(x, y, z, fovYDeg, CameraEffects.NONE, timestampNanos, epoch);
+	}
+
+	/**
+	 * Records a post-collision camera coordinate, end-of-tick vertical FOV, and view-space effects.
+	 */
+	public synchronized void recordTick(
+			double x, double y, double z, float fovYDeg, CameraEffects effects, long timestampNanos, long epoch) {
 		if (epoch != this.producerEpoch) {
 			resetProducerLocked(epoch);
 		}
@@ -109,7 +126,8 @@ public final class TickTrajectoryBuffer {
 		}
 
 		// Record keyframe into immutable ring buffer.
-		Keyframe kf = new Keyframe(x, y, z, seq, timestampNanos);
+		Keyframe kf =
+				new Keyframe(x, y, z, fovYDeg, effects != null ? effects : CameraEffects.NONE, seq, timestampNanos);
 		if (this.producerCount < CAPACITY) {
 			this.producerRing[this.producerCount++] = kf;
 		} else {
@@ -225,10 +243,14 @@ public final class TickTrajectoryBuffer {
 				double x = k0.x() + (k1.x() - k0.x()) * alpha;
 				double y = k0.y() + (k1.y() - k0.y()) * alpha;
 				double z = k0.z() + (k1.z() - k0.z()) * alpha;
-				return new Sample(x, y, z, u, true);
+				float fovY = (k0.fovYDeg() > 0.0f && k1.fovYDeg() > 0.0f)
+						? (float) (k0.fovYDeg() + (k1.fovYDeg() - k0.fovYDeg()) * alpha)
+						: k1.fovYDeg();
+				CameraEffects fx = CameraEffects.lerp(k0.effects(), k1.effects(), (float) alpha);
+				return new Sample(x, y, z, fovY, fx, u, true);
 			}
 		}
-		return new Sample(latest.x(), latest.y(), latest.z(), maxU, true);
+		return new Sample(latest.x(), latest.y(), latest.z(), latest.fovYDeg(), latest.effects(), maxU, true);
 	}
 
 	private static double clamp(double v, double min, double max) {

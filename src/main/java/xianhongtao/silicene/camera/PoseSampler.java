@@ -52,12 +52,22 @@ public final class PoseSampler {
 	}
 
 	public void recordTickPosition(double x, double y, double z, long timestampNanos) {
-		this.trajectoryBuffer.recordTick(x, y, z, timestampNanos, this.continuityEpoch.get());
+		recordTickPosition(x, y, z, 0.0f, CameraEffects.NONE, timestampNanos);
+	}
+
+	public void recordTickPosition(double x, double y, double z, float fovYDeg, long timestampNanos) {
+		recordTickPosition(x, y, z, fovYDeg, CameraEffects.NONE, timestampNanos);
+	}
+
+	public void recordTickPosition(
+			double x, double y, double z, float fovYDeg, CameraEffects effects, long timestampNanos) {
+		this.trajectoryBuffer.recordTick(x, y, z, fovYDeg, effects, timestampNanos, this.continuityEpoch.get());
 	}
 
 	/**
 	 * Samples the async presentation pose at {@code nowNanos}, substituting the smoothed
-	 * {@link TickTrajectoryBuffer} position when at least two keyframes exist in the current epoch.
+	 * {@link TickTrajectoryBuffer} position, live interpolated FOV, and camera effects when at
+	 * least two keyframes exist in the current epoch.
 	 */
 	public CameraPose samplePresentPose(long nowNanos) {
 		CameraPose latest = this.latestPose.get();
@@ -69,11 +79,12 @@ public final class PoseSampler {
 		if (!sample.valid()) {
 			return latest;
 		}
+		float fovYDeg = (sample.fovYDeg() > 0.0f) ? sample.fovYDeg() : latest.fovYDeg();
 		return new CameraPose(
 				latest.yawDeg(),
 				latest.pitchDeg(),
 				latest.rollDeg(),
-				latest.fovYDeg(),
+				fovYDeg,
 				latest.aspect(),
 				latest.timestampNanos(),
 				latest.sequence(),
@@ -82,7 +93,8 @@ public final class PoseSampler {
 				sample.z(),
 				latest.viewRotMatrix(),
 				latest.projMatrix(),
-				latest.continuityEpoch());
+				latest.continuityEpoch(),
+				sample.effects());
 	}
 
 	public CameraPose samplePresentPose() {

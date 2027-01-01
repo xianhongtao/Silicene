@@ -16,6 +16,7 @@
 		"VulkanGpuSurfaceMixin",
 		"VulkanQueueSubmissionMixin",
 		"WindowMixin",
+		"accessor.CameraAccessor",
 		"accessor.D3D12GpuSurfaceAccessor",
 		"accessor.FrontendGpuDeviceAccessor",
 		"accessor.FrontendGpuSurfaceAccessor",
