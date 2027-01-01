@@ -12,8 +12,28 @@ final class SpirvCompilerTest {
 	}
 
 	@Test
-	void compilesHandMaskDilateComputeShaderToValidSpirv() {
-		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/hand_mask_dilate.comp"));
+	void compilesCaptureDepthMaskComputeShaderToValidSpirv() {
+		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/capture_depth_mask.comp"));
+	}
+
+	@Test
+	void compilesWarp6DofSplatComputeShaderToValidSpirv() {
+		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/warp_6dof_splat.comp"));
+	}
+
+	@Test
+	void compilesWarp6DofInitComputeShaderToValidSpirv() {
+		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/warp_6dof_init.comp"));
+	}
+
+	@Test
+	void compilesWarp6DofJfaComputeShaderToValidSpirv() {
+		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/warp_6dof_jfa.comp"));
+	}
+
+	@Test
+	void compilesWarp6DofCompositeComputeShaderToValidSpirv() {
+		assertValidSpirv(SpirvCompiler.compileComputeResource("assets/silicene/shaders/warp_6dof_composite.comp"));
 	}
 
 	private static void assertValidSpirv(byte[] spirv) {

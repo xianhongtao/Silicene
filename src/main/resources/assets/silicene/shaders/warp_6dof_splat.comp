@@ -1,0 +1,195 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform Warp6DofParams {
+    mat4 uSrcViewProj;
+    mat4 uSrcInvViewProj;
+    mat4 uDstViewProj;
+    mat4 uDstInvViewProj;
+    mat4 uHistViewProj;
+    mat4 uHistInvViewProj;
+    vec4 uDeltaPos;
+    vec4 uHistDeltaPos;
+    ivec4 uSizes;            // xy = worldSize, zw = outputSize
+    ivec4 uCropAndFlags;     // xy = cropOffset, z = flags, w = unused
+    vec4 uSkyParams;         // xy = overscanScale, z = skyDepthEps, w = depthTolerance
+    ivec4 uHistAndHalfSizes; // xy = histWorldSize, zw = halfOutputSize
+    vec4 uTemporalParams;    // x = fadeStep, y = frameChanged, z = epochReset, w = unused
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D uWorldDepth;
+layout(set = 0, binding = 2) uniform usampler2D uWorldMask;
+layout(set = 0, binding = 3, std430) buffer TargetDepthBuffer {
+    uint targetDepth[];
+};
+
+layout(push_constant, std430) uniform PushConstants {
+    int uIsHistory;
+} pc;
+
+const uint FLAG_HAND_MASK = 4u;
+const uint FLAG_HIST_HAND_MASK = 128u;
+const uint MASK_HAND_EXACT = 1u;
+
+const int TILE_DIM = 17;
+const int TILE_PIXELS = TILE_DIM * TILE_DIM;
+
+shared vec3 sDstCoord[TILE_PIXELS]; // xy = dst pixel float, z = dst reversed-Z
+shared float sSrcZ[TILE_PIXELS];
+shared uint sValid[TILE_PIXELS];
+
+void splatDepth(ivec2 dstPx, float dstZ, ivec2 outSize) {
+    if (dstPx.x < 0 || dstPx.y < 0 || dstPx.x >= outSize.x || dstPx.y >= outSize.y) {
+        return;
+    }
+    uint bits = floatBitsToUint(dstZ);
+    int idx = dstPx.y * outSize.x + dstPx.x;
+    if (targetDepth[idx] < bits) {
+        atomicMax(targetDepth[idx], bits);
+    }
+}
+
+bool depthContinuous(float zA, float zB) {
+    float maxZ = max(zA, zB);
+    return abs(zA - zB) <= max(maxZ * 0.05, 1.0e-4);
+}
+
+void splatSegment(vec3 a, vec3 b, ivec2 outSize) {
+    vec2 diff = b.xy - a.xy;
+    float maxSteps = max(abs(diff.x), abs(diff.y));
+    if (maxSteps <= 1.0 || maxSteps > 8.0) {
+        return;
+    }
+    int steps = int(ceil(maxSteps));
+    float invSteps = 1.0 / float(steps);
+    for (int i = 1; i < steps; i++) {
+        float t = float(i) * invSteps;
+        vec2 p = mix(a.xy, b.xy, t);
+        float z = mix(a.z, b.z, t);
+        splatDepth(ivec2(floor(p)), z, outSize);
+    }
+}
+
+void main() {
+    bool isHist = (pc.uIsHistory != 0);
+    ivec2 worldSize = isHist ? ubo.uHistAndHalfSizes.xy : ubo.uSizes.xy;
+    ivec2 outSize = ubo.uSizes.zw;
+    uint flags = uint(ubo.uCropAndFlags.z);
+    bool useHandMask = isHist ? ((flags & FLAG_HIST_HAND_MASK) != 0u) : ((flags & FLAG_HAND_MASK) != 0u);
+    mat4 invSrcVP = isHist ? ubo.uHistInvViewProj : ubo.uSrcInvViewProj;
+    vec3 deltaPos = isHist ? ubo.uHistDeltaPos.xyz : ubo.uDeltaPos.xyz;
+    float skyEps = ubo.uSkyParams.z;
+
+    ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 16;
+    uint lid = gl_LocalInvocationIndex;
+
+    for (uint idx = lid; idx < uint(TILE_PIXELS); idx += 256u) {
+        int ty = int(idx) / TILE_DIM;
+        int tx = int(idx) - ty * TILE_DIM;
+        ivec2 samplePx = groupOrigin + ivec2(tx, ty);
+
+        uint valid = 0u;
+        float srcZ = 0.0;
+        vec3 dstCoord = vec3(0.0);
+
+        if (samplePx.x < worldSize.x && samplePx.y < worldSize.y) {
+            srcZ = texelFetch(uWorldDepth, samplePx, 0).r;
+            uint mask = useHandMask ? texelFetch(uWorldMask, samplePx, 0).r : 0u;
+            if (srcZ > skyEps && (mask & MASK_HAND_EXACT) == 0u) {
+                vec2 srcUv = (vec2(samplePx) + 0.5) / vec2(worldSize);
+                vec2 srcNdc = srcUv * 2.0 - 1.0;
+                vec4 hSrc = invSrcVP * vec4(srcNdc, srcZ, 1.0);
+                if (abs(hSrc.w) > 1.0e-7) {
+                    vec3 xSrc = hSrc.xyz / hSrc.w;
+                    vec3 xDst = xSrc + deltaPos;
+                    vec4 hDst = ubo.uDstViewProj * vec4(xDst, 1.0);
+                    if (hDst.w > 1.0e-5) {
+                        vec3 dstNdc = hDst.xyz / hDst.w;
+                        if (dstNdc.z > 0.0 && dstNdc.z <= 1.0) {
+                            vec2 dstPx = (dstNdc.xy * 0.5 + 0.5) * vec2(outSize);
+                            dstCoord = vec3(dstPx, dstNdc.z);
+                            valid = 1u;
+                        }
+                    }
+                }
+            }
+        }
+
+        sDstCoord[idx] = dstCoord;
+        sSrcZ[idx] = srcZ;
+        sValid[idx] = valid;
+    }
+
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= worldSize.x || px.y >= worldSize.y) {
+        return;
+    }
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int cIdx = ly * TILE_DIM + lx;
+    if (sValid[cIdx] == 0u) {
+        return;
+    }
+
+    vec3 c = sDstCoord[cIdx];
+    float cSrcZ = sSrcZ[cIdx];
+    ivec2 cPx = ivec2(floor(c.xy));
+    splatDepth(cPx, c.z, outSize);
+
+    // Continuous-surface crack closing when moving forward magnifies adjacent texels beyond 4-connectivity.
+    int rIdx = ly * TILE_DIM + (lx + 1);
+    int bIdx = (ly + 1) * TILE_DIM + lx;
+    bool rightCont = (sValid[rIdx] != 0u) && depthContinuous(cSrcZ, sSrcZ[rIdx]);
+    bool bottomCont = (sValid[bIdx] != 0u) && depthContinuous(cSrcZ, sSrcZ[bIdx]);
+
+    vec3 r = sDstCoord[rIdx];
+    vec3 b = sDstCoord[bIdx];
+    float rDist = rightCont ? max(abs(r.x - c.x), abs(r.y - c.y)) : 0.0;
+    float bDist = bottomCont ? max(abs(b.x - c.x), abs(b.y - c.y)) : 0.0;
+
+    if (rDist <= 1.0 && bDist <= 1.0) {
+        return;
+    }
+
+    if (rightCont && rDist > 1.0) {
+        splatSegment(c, r, outSize);
+    }
+    if (bottomCont && bDist > 1.0) {
+        splatSegment(c, b, outSize);
+    }
+
+    // Fill parallelogram interior if both edges expanded within a conservative 6px cap.
+    if (rightCont && bottomCont && rDist <= 6.0 && bDist <= 6.0) {
+        vec2 e1 = r.xy - c.xy;
+        vec2 e2 = b.xy - c.xy;
+        float det = e1.x * e2.y - e1.y * e2.x;
+        if (abs(det) > 1.0e-3) {
+            vec2 p0 = c.xy;
+            vec2 p1 = r.xy;
+            vec2 p2 = b.xy;
+            vec2 p3 = r.xy + e2;
+            ivec2 bbMin = max(ivec2(0), ivec2(floor(min(min(p0, p1), min(p2, p3)))));
+            ivec2 bbMax = min(outSize - ivec2(1), ivec2(floor(max(max(p0, p1), max(p2, p3)))));
+            if ((bbMax.x - bbMin.x) <= 6 && (bbMax.y - bbMin.y) <= 6) {
+                float invDet = 1.0 / det;
+                float dz1 = r.z - c.z;
+                float dz2 = b.z - c.z;
+                for (int y = bbMin.y; y <= bbMax.y; y++) {
+                    for (int x = bbMin.x; x <= bbMax.x; x++) {
+                        vec2 rel = vec2(float(x) + 0.5, float(y) + 0.5) - c.xy;
+                        float u = (rel.x * e2.y - rel.y * e2.x) * invDet;
+                        float v = (e1.x * rel.y - e1.y * rel.x) * invDet;
+                        if (u >= -0.05 && u <= 1.05 && v >= -0.05 && v <= 1.05) {
+                            float z = clamp(c.z + dz1 * clamp(u, 0.0, 1.0) + dz2 * clamp(v, 0.0, 1.0), 1.0e-7, 1.0);
+                            splatDepth(ivec2(x, y), z, outSize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

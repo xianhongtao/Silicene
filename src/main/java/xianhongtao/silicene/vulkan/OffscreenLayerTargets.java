@@ -35,6 +35,10 @@ public final class OffscreenLayerTargets {
 	private long handMaskAllocation;
 	private long handMaskImageView;
 
+	private long worldDepthImage;
+	private long worldDepthAllocation;
+	private long worldDepthImageView;
+
 	public int worldWidth() {
 		return this.worldWidth;
 	}
@@ -83,12 +87,22 @@ public final class OffscreenLayerTargets {
 		return this.handMaskImageView;
 	}
 
+	public long worldDepthVkImage() {
+		return this.worldDepthImage;
+	}
+
+	public long worldDepthVkImageView() {
+		return this.worldDepthImageView;
+	}
+
 	public boolean isInitialized() {
 		return this.worldCopyTarget != null
 				&& this.outputImage != 0L
 				&& this.outputImageView != 0L
 				&& this.handMaskImage != 0L
-				&& this.handMaskImageView != 0L;
+				&& this.handMaskImageView != 0L
+				&& this.worldDepthImage != 0L
+				&& this.worldDepthImageView != 0L;
 	}
 
 	public void ensureSize(
@@ -144,15 +158,31 @@ public final class OffscreenLayerTargets {
 					stack,
 					worldWidth,
 					worldHeight,
-					VK10.VK_FORMAT_R8_UNORM,
-					VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
-					"hand_mask");
+					VK10.VK_FORMAT_R8_UINT,
+					VK10.VK_IMAGE_USAGE_STORAGE_BIT
+							| VK10.VK_IMAGE_USAGE_SAMPLED_BIT
+							| VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+					"world_mask");
 			this.handMaskImage = maskHandle[0];
 			this.handMaskAllocation = maskHandle[1];
 			this.handMaskImageView = maskHandle[2];
 
+			long[] depthHandle = createStorageImage(
+					device,
+					stack,
+					worldWidth,
+					worldHeight,
+					VK10.VK_FORMAT_R32_SFLOAT,
+					VK10.VK_IMAGE_USAGE_STORAGE_BIT
+							| VK10.VK_IMAGE_USAGE_SAMPLED_BIT
+							| VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+					"world_depth");
+			this.worldDepthImage = depthHandle[0];
+			this.worldDepthAllocation = depthHandle[1];
+			this.worldDepthImageView = depthHandle[2];
+
 			VkCommandBuffer cmdBuf = encoder.allocateAndBeginTransientCommandBuffer();
-			VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(2, stack);
+			VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(3, stack);
 			fillGeneralBarrier(
 					barriers.get(0),
 					this.outputImage,
@@ -160,7 +190,15 @@ public final class OffscreenLayerTargets {
 			fillGeneralBarrier(
 					barriers.get(1),
 					this.handMaskImage,
-					VK10.VK_ACCESS_SHADER_WRITE_BIT | VK10.VK_ACCESS_SHADER_READ_BIT);
+					VK10.VK_ACCESS_SHADER_WRITE_BIT
+							| VK10.VK_ACCESS_SHADER_READ_BIT
+							| VK10.VK_ACCESS_TRANSFER_READ_BIT);
+			fillGeneralBarrier(
+					barriers.get(2),
+					this.worldDepthImage,
+					VK10.VK_ACCESS_SHADER_WRITE_BIT
+							| VK10.VK_ACCESS_SHADER_READ_BIT
+							| VK10.VK_ACCESS_TRANSFER_READ_BIT);
 
 			VK10.vkCmdPipelineBarrier(
 					cmdBuf,
@@ -270,6 +308,12 @@ public final class OffscreenLayerTargets {
 			if (this.handMaskImage != 0L) {
 				Vma.vmaDestroyImage(device.vma(), this.handMaskImage, this.handMaskAllocation);
 			}
+			if (this.worldDepthImageView != 0L) {
+				VK10.vkDestroyImageView(device.vkDevice(), this.worldDepthImageView, null);
+			}
+			if (this.worldDepthImage != 0L) {
+				Vma.vmaDestroyImage(device.vma(), this.worldDepthImage, this.worldDepthAllocation);
+			}
 		}
 		this.outputImageView = 0L;
 		this.outputImage = 0L;
@@ -277,6 +321,9 @@ public final class OffscreenLayerTargets {
 		this.handMaskImageView = 0L;
 		this.handMaskImage = 0L;
 		this.handMaskAllocation = 0L;
+		this.worldDepthImageView = 0L;
+		this.worldDepthImage = 0L;
+		this.worldDepthAllocation = 0L;
 		this.worldWidth = 0;
 		this.worldHeight = 0;
 		this.outputWidth = 0;

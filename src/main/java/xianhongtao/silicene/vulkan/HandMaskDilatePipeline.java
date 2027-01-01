@@ -21,11 +21,21 @@ import org.lwjgl.vulkan.VkWriteDescriptorSet;
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 
+/**
+ * Unified depth + multi-bit semantic mask capture pipeline ({@code capture_depth_mask.comp}).
+ * Supports both Iris ({@code depthtex1}/{@code depthtex2}) and Vanilla (pre-hand world depth
+ * + post-hand depth) capture paths into {@code R32_SFLOAT} depth and {@code R8_UINT} mask images.
+ */
 public final class HandMaskDilatePipeline {
-	private static final String SHADER_RESOURCE = "assets/silicene/shaders/hand_mask_dilate.comp";
-	private static final int PUSH_CONSTANT_SIZE = 16;
+	private static final String SHADER_RESOURCE = "assets/silicene/shaders/capture_depth_mask.comp";
+	private static final int PUSH_CONSTANT_SIZE = 20;
 	private static final int WORKGROUP_SIZE = 16;
-	private static final float DEFAULT_EPSILON = 1.0e-6f;
+	private static final float DEFAULT_EPSILON = 1.0e-5f;
+
+	public static final int MODE_IRIS = 0;
+	public static final int MODE_VANILLA_DEPTH_ONLY = 1;
+	public static final int MODE_VANILLA_MASK = 2;
+	public static final int MODE_NO_HAND_MASK = 3;
 
 	private long shaderModule;
 	private long sampler;
@@ -68,7 +78,7 @@ public final class HandMaskDilatePipeline {
 			checkVk(VK10.vkCreateSampler(device.vkDevice(), samplerInfo, null, pSampler), "vkCreateSampler");
 			this.sampler = pSampler.get(0);
 
-			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(3, stack);
+			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
 			bindings.get(0)
 					.binding(0)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
@@ -81,6 +91,11 @@ public final class HandMaskDilatePipeline {
 					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
 			bindings.get(2)
 					.binding(2)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+					.descriptorCount(1)
+					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+			bindings.get(3)
+					.binding(3)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
 					.descriptorCount(1)
 					.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
@@ -127,7 +142,7 @@ public final class HandMaskDilatePipeline {
 					.get(0)
 					.type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(2);
-			poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1);
+			poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(2);
 
 			VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
 					.sType$Default()
@@ -150,52 +165,70 @@ public final class HandMaskDilatePipeline {
 	public void recordDispatch(
 			VulkanDevice device,
 			VkCommandBuffer cmdBuf,
-			long depthTex1View,
-			long depthTex2View,
-			long handMaskView,
+			long depthAView,
+			long depthBView,
+			long worldDepthOutView,
+			long worldMaskOutView,
 			int width,
 			int height,
-			int radius) {
-		if (!isInitialized() || depthTex1View == 0L || depthTex2View == 0L || handMaskView == 0L) {
+			int radius,
+			int mode) {
+		if (!isInitialized()
+				|| depthAView == 0L
+				|| depthBView == 0L
+				|| worldDepthOutView == 0L
+				|| worldMaskOutView == 0L
+				|| width <= 0
+				|| height <= 0) {
 			return;
 		}
-		int clampedRadius = Math.max(1, Math.min(8, radius));
+		int clampedRadius = Math.max(0, Math.min(4, radius));
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkDescriptorImageInfo.Buffer d1Info = VkDescriptorImageInfo.calloc(1, stack)
+			VkDescriptorImageInfo.Buffer dAInfo = VkDescriptorImageInfo.calloc(1, stack)
 					.sampler(this.sampler)
-					.imageView(depthTex1View)
+					.imageView(depthAView)
 					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-			VkDescriptorImageInfo.Buffer d2Info = VkDescriptorImageInfo.calloc(1, stack)
+			VkDescriptorImageInfo.Buffer dBInfo = VkDescriptorImageInfo.calloc(1, stack)
 					.sampler(this.sampler)
-					.imageView(depthTex2View)
+					.imageView(depthBView)
 					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-			VkDescriptorImageInfo.Buffer maskInfo = VkDescriptorImageInfo.calloc(1, stack)
-					.imageView(handMaskView)
+			VkDescriptorImageInfo.Buffer depthOutInfo = VkDescriptorImageInfo.calloc(1, stack)
+					.imageView(worldDepthOutView)
+					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+			VkDescriptorImageInfo.Buffer maskOutInfo = VkDescriptorImageInfo.calloc(1, stack)
+					.imageView(worldMaskOutView)
 					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 
-			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(3, stack);
+			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(4, stack);
 			writes.get(0)
 					.sType$Default()
 					.dstSet(this.descriptorSet)
 					.dstBinding(0)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(1)
-					.pImageInfo(d1Info);
+					.pImageInfo(dAInfo);
 			writes.get(1)
 					.sType$Default()
 					.dstSet(this.descriptorSet)
 					.dstBinding(1)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(1)
-					.pImageInfo(d2Info);
+					.pImageInfo(dBInfo);
 			writes.get(2)
 					.sType$Default()
 					.dstSet(this.descriptorSet)
 					.dstBinding(2)
 					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
 					.descriptorCount(1)
-					.pImageInfo(maskInfo);
+					.pImageInfo(depthOutInfo);
+			writes.get(3)
+					.sType$Default()
+					.dstSet(this.descriptorSet)
+					.dstBinding(3)
+					.descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+					.descriptorCount(1)
+					.pImageInfo(maskOutInfo);
 			VK10.vkUpdateDescriptorSets(device.vkDevice(), writes, null);
 
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
@@ -213,7 +246,8 @@ public final class HandMaskDilatePipeline {
 			pushBuf.putInt(0, width);
 			pushBuf.putInt(4, height);
 			pushBuf.putInt(8, clampedRadius);
-			pushBuf.putFloat(12, DEFAULT_EPSILON);
+			pushBuf.putInt(12, mode);
+			pushBuf.putFloat(16, DEFAULT_EPSILON);
 			pushBuf.position(0).limit(PUSH_CONSTANT_SIZE);
 
 			VK10.vkCmdPushConstants(cmdBuf, this.pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);

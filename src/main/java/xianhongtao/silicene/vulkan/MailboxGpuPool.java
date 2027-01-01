@@ -88,7 +88,7 @@ public final class MailboxGpuPool {
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkImageMemoryBarrier.Buffer barriers =
-					VkImageMemoryBarrier.calloc(FrameMailbox.SLOT_COUNT * 3 + ASYNC_OUTPUT_COUNT, stack);
+					VkImageMemoryBarrier.calloc(FrameMailbox.SLOT_COUNT * 4 + ASYNC_OUTPUT_COUNT, stack);
 			int barrierIdx = 0;
 
 			for (int i = 0; i < ASYNC_OUTPUT_COUNT; i++) {
@@ -147,7 +147,7 @@ public final class MailboxGpuPool {
 						stack,
 						worldWidth,
 						worldHeight,
-						VK10.VK_FORMAT_R8_UNORM,
+						VK10.VK_FORMAT_R8_UINT,
 						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
 						sharedFamilies,
 						"mailbox_mask_" + i);
@@ -155,6 +155,20 @@ public final class MailboxGpuPool {
 				slot.handMaskAllocation = mask[1];
 				slot.handMaskImageView = mask[2];
 				fillGeneralBarrier(barriers.get(barrierIdx++), slot.handMaskImage);
+
+				long[] depth = createImage(
+						device,
+						stack,
+						worldWidth,
+						worldHeight,
+						VK10.VK_FORMAT_R32_SFLOAT,
+						VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT,
+						sharedFamilies,
+						"mailbox_depth_" + i);
+				slot.worldDepthImage = depth[0];
+				slot.worldDepthAllocation = depth[1];
+				slot.worldDepthImageView = depth[2];
+				fillGeneralBarrier(barriers.get(barrierIdx++), slot.worldDepthImage);
 			}
 
 			VkCommandBuffer cmdBuf = encoder.allocateAndBeginTransientCommandBuffer();
@@ -195,17 +209,19 @@ public final class MailboxGpuPool {
 			OffscreenLayerTargets srcTargets,
 			FrameMailbox.Slot dstSlot,
 			boolean hasHud,
-			boolean hasHandMask) {
+			boolean hasHandMask,
+			boolean hasDepth) {
 		int hudW = srcTargets.outputWidth();
 		int hudH = srcTargets.outputHeight();
 		int maskW = srcTargets.worldWidth();
 		int maskH = srcTargets.worldHeight();
-		if ((!hasHud && !hasHandMask) || hudW <= 0 || hudH <= 0 || maskW <= 0 || maskH <= 0) {
+		if ((!hasHud && !hasHandMask && !hasDepth) || hudW <= 0 || hudH <= 0 || maskW <= 0 || maskH <= 0) {
 			return;
 		}
 		long srcHud =
 				hasHud ? RenderPearlBridge.getVkImage(srcTargets.hudTarget().getColorTexture()) : 0L;
 		long srcMask = hasHandMask ? srcTargets.handMaskVkImage() : 0L;
+		long srcDepth = hasDepth ? srcTargets.worldDepthVkImage() : 0L;
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
@@ -228,6 +244,16 @@ public final class MailboxGpuPool {
 						dstSlot.handMaskImage,
 						VK10.VK_IMAGE_LAYOUT_GENERAL,
 						maskRegion);
+			}
+			if (hasDepth && srcDepth != 0L && dstSlot.worldDepthImage != 0L) {
+				VkImageCopy.Buffer depthRegion = makeCopyRegion(stack, maskW, maskH);
+				VK10.vkCmdCopyImage(
+						cmdBuf,
+						srcDepth,
+						VK10.VK_IMAGE_LAYOUT_GENERAL,
+						dstSlot.worldDepthImage,
+						VK10.VK_IMAGE_LAYOUT_GENERAL,
+						depthRegion);
 			}
 			VulkanCommandEncoder.memoryBarrier(cmdBuf, stack);
 		}
@@ -269,6 +295,7 @@ public final class MailboxGpuPool {
 				destroyImage(device, slot.worldImage, slot.worldAllocation, slot.worldImageView);
 				destroyImage(device, slot.hudImage, slot.hudAllocation, slot.hudImageView);
 				destroyImage(device, slot.handMaskImage, slot.handMaskAllocation, slot.handMaskImageView);
+				destroyImage(device, slot.worldDepthImage, slot.worldDepthAllocation, slot.worldDepthImageView);
 			}
 			slot.worldImage = 0L;
 			slot.worldAllocation = 0L;
@@ -279,6 +306,9 @@ public final class MailboxGpuPool {
 			slot.handMaskImage = 0L;
 			slot.handMaskAllocation = 0L;
 			slot.handMaskImageView = 0L;
+			slot.worldDepthImage = 0L;
+			slot.worldDepthAllocation = 0L;
+			slot.worldDepthImageView = 0L;
 		}
 		this.worldWidth = 0;
 		this.worldHeight = 0;

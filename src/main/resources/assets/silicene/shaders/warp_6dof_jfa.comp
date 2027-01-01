@@ -1,0 +1,92 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform Warp6DofParams {
+    mat4 uSrcViewProj;
+    mat4 uSrcInvViewProj;
+    mat4 uDstViewProj;
+    mat4 uDstInvViewProj;
+    mat4 uHistViewProj;
+    mat4 uHistInvViewProj;
+    vec4 uDeltaPos;
+    vec4 uHistDeltaPos;
+    ivec4 uSizes;            // xy = worldSize, zw = outputSize
+    ivec4 uCropAndFlags;     // xy = cropOffset, z = flags, w = unused
+    vec4 uSkyParams;         // xy = overscanScale, z = skyDepthEps, w = depthTolerance
+    ivec4 uHistAndHalfSizes; // xy = histWorldSize, zw = halfOutputSize
+    vec4 uTemporalParams;    // x = fadeStep, y = frameChanged, z = epochReset, w = unused
+} ubo;
+
+layout(set = 0, binding = 1) uniform usampler2D uJfaSeedIn;
+layout(set = 0, binding = 2) uniform sampler2D uJfaBarrier;
+layout(set = 0, binding = 3, rg32ui) uniform writeonly uimage2D uJfaSeedOut;
+
+layout(push_constant, std430) uniform PushConstants {
+    int uStep;
+} pc;
+
+const uint JFA_INVALID_COORD = 0xFFFFFFFFu;
+const float LAMBDA_DEPTH = 400.0;
+const float BARRIER_PENALTY = 10000.0;
+
+void main() {
+    ivec2 hpx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 halfSize = ubo.uHistAndHalfSizes.zw;
+    if (hpx.x >= halfSize.x || hpx.y >= halfSize.y) {
+        return;
+    }
+
+    // Early exit: valid seed cells were already dual-written to A & B in Pass 2.
+    if (texelFetch(uJfaBarrier, hpx, 0).r >= 0.0) {
+        return;
+    }
+
+    ivec2 maxHalf = halfSize - ivec2(1);
+    vec2 curFullPos = vec2(hpx * 2) + 1.0;
+    vec2 curHalfPos = vec2(hpx) + 0.5;
+    int step = max(1, pc.uStep);
+
+    uvec2 bestSeed = uvec2(JFA_INVALID_COORD, 0u);
+    float bestScore = 1.0e30;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 nPos = clamp(hpx + ivec2(dx, dy) * step, ivec2(0), maxHalf);
+            uvec2 cand = texelFetch(uJfaSeedIn, nPos, 0).rg;
+            if (cand.x == JFA_INVALID_COORD) {
+                continue;
+            }
+
+            vec2 seedFullPos = vec2(float(cand.x & 0xFFFFu), float(cand.x >> 16u)) + 0.5;
+            float candZ = uintBitsToFloat(cand.y);
+            float dist = length(seedFullPos - curFullPos);
+            float score = dist + LAMBDA_DEPTH * candZ;
+
+            if (score >= bestScore) {
+                continue;
+            }
+
+            // Foreground barrier ray test: penalize crossing a closer foreground surface to reach a background seed.
+            vec2 seedHalfPos = seedFullPos * 0.5;
+            int taps = (dist >= 32.0) ? 6 : 3;
+            float barrierThresh = max(candZ * 1.35, candZ + 0.002);
+            for (int t = 1; t <= taps; t++) {
+                float frac = float(t) / float(taps + 1);
+                ivec2 midHalf = clamp(ivec2(mix(curHalfPos, seedHalfPos, frac)), ivec2(0), maxHalf);
+                float barZ = texelFetch(uJfaBarrier, midHalf, 0).r;
+                if (barZ > barrierThresh) {
+                    score += BARRIER_PENALTY;
+                    break;
+                }
+            }
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestSeed = cand;
+            }
+        }
+    }
+
+    imageStore(uJfaSeedOut, hpx, uvec4(bestSeed, 0u, 0u));
+}

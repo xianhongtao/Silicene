@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongPredicate;
 
 public final class FrameMailbox {
-	public static final int SLOT_COUNT = 4;
+	public static final int SLOT_COUNT = 6;
 
 	public enum SlotState {
 		FREE,
@@ -24,6 +24,7 @@ public final class FrameMailbox {
 		public volatile CameraPose renderPose;
 		public volatile long timelineTargetValue;
 		public volatile long sequence;
+		public volatile long continuityEpoch;
 		public volatile int width;
 		public volatile int height;
 		public volatile int worldWidth;
@@ -35,6 +36,7 @@ public final class FrameMailbox {
 		public volatile boolean hasHud;
 		public volatile boolean hasHand;
 		public volatile boolean hasHandMask;
+		public volatile boolean hasDepth;
 
 		public volatile long worldImage;
 		public volatile long worldAllocation;
@@ -45,6 +47,9 @@ public final class FrameMailbox {
 		public volatile long handMaskImage;
 		public volatile long handMaskAllocation;
 		public volatile long handMaskImageView;
+		public volatile long worldDepthImage;
+		public volatile long worldDepthAllocation;
+		public volatile long worldDepthImageView;
 
 		Slot(int index) {
 			this.index = index;
@@ -54,6 +59,7 @@ public final class FrameMailbox {
 			this.renderPose = null;
 			this.timelineTargetValue = 0L;
 			this.sequence = 0L;
+			this.continuityEpoch = 0L;
 			this.width = 0;
 			this.height = 0;
 			this.worldWidth = 0;
@@ -65,6 +71,7 @@ public final class FrameMailbox {
 			this.hasHud = false;
 			this.hasHand = false;
 			this.hasHandMask = false;
+			this.hasDepth = false;
 		}
 	}
 
@@ -109,26 +116,30 @@ public final class FrameMailbox {
 			}
 		}
 
-		// Preserve the single highest-sequence READY slot so the consumer always has a latest completed frame.
+		// Preserve the two highest-sequence READY slots so the consumer has both current and history frames.
 		long maxReadySeq = Long.MIN_VALUE;
+		long secondReadySeq = Long.MIN_VALUE;
 		int readyCount = 0;
 		for (Slot slot : this.slots) {
 			if (slot.state.get() == SlotState.READY) {
 				readyCount++;
 				long seq = slot.sequence;
 				if (seq > maxReadySeq) {
+					secondReadySeq = maxReadySeq;
 					maxReadySeq = seq;
+				} else if (seq > secondReadySeq) {
+					secondReadySeq = seq;
 				}
 			}
 		}
 
-		if (readyCount >= 2) {
+		if (readyCount >= 3) {
 			while (true) {
 				Slot oldest = null;
 				long oldestSeq = Long.MAX_VALUE;
 				for (Slot slot : this.slots) {
 					if (slot.state.get() == SlotState.READY
-							&& slot.sequence < maxReadySeq
+							&& slot.sequence < secondReadySeq
 							&& slot.sequence < oldestSeq) {
 						oldest = slot;
 						oldestSeq = slot.sequence;
@@ -169,7 +180,8 @@ public final class FrameMailbox {
 				1.0f,
 				hasHud,
 				hasHand,
-				hasHandMask);
+				hasHandMask,
+				false);
 	}
 
 	public void publishSlot(
@@ -186,9 +198,11 @@ public final class FrameMailbox {
 			float overscanScaleY,
 			boolean hasHud,
 			boolean hasHand,
-			boolean hasHandMask) {
+			boolean hasHandMask,
+			boolean hasDepth) {
 		Slot slot = this.slots[slotIndex];
 		slot.renderPose = renderPose;
+		slot.continuityEpoch = renderPose != null ? renderPose.continuityEpoch() : 0L;
 		slot.timelineTargetValue = timelineTargetValue;
 		slot.width = outputWidth;
 		slot.height = outputHeight;
@@ -201,6 +215,7 @@ public final class FrameMailbox {
 		slot.hasHud = hasHud;
 		slot.hasHand = hasHand;
 		slot.hasHandMask = hasHandMask;
+		slot.hasDepth = hasDepth;
 		slot.sequence = this.nextSequence.incrementAndGet();
 
 		if (timelineTargetValue > 0L) {
@@ -249,8 +264,56 @@ public final class FrameMailbox {
 		}
 	}
 
+	/**
+	 * Atomically acquires the latest completed slot ({@code outPair[0]}) and, if available,
+	 * the most recent earlier completed slot from the same {@code continuityEpoch} ({@code outPair[1]}).
+	 * Returns {@code true} if at least the current slot was acquired.
+	 */
+	public boolean acquireLatestPair(LongPredicate isTimelineComplete, int[] outPair) {
+		outPair[0] = -1;
+		outPair[1] = -1;
+		int current = acquireLatestCompletedSlot(isTimelineComplete);
+		if (current < 0) {
+			return false;
+		}
+		outPair[0] = current;
+		Slot currentSlot = this.slots[current];
+		long targetEpoch = currentSlot.continuityEpoch;
+		long currentSeq = currentSlot.sequence;
+
+		while (true) {
+			Slot bestHist = null;
+			long bestHistSeq = Long.MIN_VALUE;
+			for (Slot slot : this.slots) {
+				if (slot.index != current
+						&& slot.state.get() == SlotState.READY
+						&& slot.continuityEpoch == targetEpoch
+						&& slot.sequence < currentSeq
+						&& slot.sequence > bestHistSeq) {
+					bestHistSeq = slot.sequence;
+					bestHist = slot;
+				}
+			}
+			if (bestHist == null) {
+				break;
+			}
+			if (bestHist.state.compareAndSet(SlotState.READY, SlotState.READING)) {
+				outPair[1] = bestHist.index;
+				break;
+			}
+		}
+		return true;
+	}
+
 	public void releaseReadSlot(int slotIndex) {
-		this.slots[slotIndex].state.compareAndSet(SlotState.READING, SlotState.READY);
+		if (slotIndex >= 0) {
+			this.slots[slotIndex].state.compareAndSet(SlotState.READING, SlotState.READY);
+		}
+	}
+
+	public void releaseReadPair(int currentSlot, int historySlot) {
+		releaseReadSlot(historySlot);
+		releaseReadSlot(currentSlot);
 	}
 
 	public void resetAll() {

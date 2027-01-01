@@ -38,6 +38,7 @@ public final class ReprojectionComputePipeline {
 
 	private long shaderModule;
 	private long sampler;
+	private long nearestSampler;
 	private long descriptorSetLayout;
 	private long pipelineLayout;
 	private long pipeline;
@@ -78,6 +79,18 @@ public final class ReprojectionComputePipeline {
 			LongBuffer pSampler = stack.mallocLong(1);
 			checkVk(VK10.vkCreateSampler(device.vkDevice(), samplerInfo, null, pSampler), "vkCreateSampler");
 			this.sampler = pSampler.get(0);
+
+			VkSamplerCreateInfo nearestInfo = VkSamplerCreateInfo.calloc(stack)
+					.sType$Default()
+					.magFilter(VK10.VK_FILTER_NEAREST)
+					.minFilter(VK10.VK_FILTER_NEAREST)
+					.mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
+					.addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+					.maxLod(1.0f);
+			checkVk(VK10.vkCreateSampler(device.vkDevice(), nearestInfo, null, pSampler), "vkCreateSampler(nearest)");
+			this.nearestSampler = pSampler.get(0);
 
 			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(5, stack);
 			for (int i = 0; i < 3; i++) {
@@ -354,7 +367,7 @@ public final class ReprojectionComputePipeline {
 					.imageView(outputView)
 					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 			VkDescriptorImageInfo.Buffer handMaskInfo = VkDescriptorImageInfo.calloc(1, stack)
-					.sampler(this.sampler)
+					.sampler(this.nearestSampler)
 					.imageView(handMaskView)
 					.imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 
@@ -453,6 +466,9 @@ public final class ReprojectionComputePipeline {
 			if (this.sampler != 0L) {
 				VK10.vkDestroySampler(device.vkDevice(), this.sampler, null);
 			}
+			if (this.nearestSampler != 0L) {
+				VK10.vkDestroySampler(device.vkDevice(), this.nearestSampler, null);
+			}
 			if (this.shaderModule != 0L) {
 				VK10.vkDestroyShaderModule(device.vkDevice(), this.shaderModule, null);
 			}
@@ -463,6 +479,7 @@ public final class ReprojectionComputePipeline {
 		this.pipelineLayout = 0L;
 		this.descriptorSetLayout = 0L;
 		this.sampler = 0L;
+		this.nearestSampler = 0L;
 		this.shaderModule = 0L;
 	}
 

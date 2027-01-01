@@ -1,0 +1,118 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDepthA;
+layout(set = 0, binding = 1) uniform sampler2D uDepthB;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D uWorldDepth;
+layout(set = 0, binding = 3, r8ui) uniform writeonly uimage2D uWorldMask;
+
+layout(push_constant, std430) uniform PushConstants {
+    ivec2 uSize;
+    int uRadius;
+    int uMode;
+    float uEpsilon;
+} pc;
+
+const int MODE_IRIS = 0;
+const int MODE_VANILLA_DEPTH_ONLY = 1;
+const int MODE_VANILLA_MASK = 2;
+const int MODE_NO_HAND_MASK = 3;
+
+const uint MASK_HAND_EXACT = 1u;
+const uint MASK_HAND_SAFETY = 2u;
+const uint MASK_DEPTH_CLIFF = 4u;
+
+const int HALO = 4;
+const int TILE_DIM = 24;
+const int TILE_PIXELS = TILE_DIM * TILE_DIM;
+
+shared float sDepth[TILE_PIXELS];
+shared uint sHand[TILE_PIXELS];
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+
+    if (pc.uMode == MODE_VANILLA_DEPTH_ONLY) {
+        if (px.x < pc.uSize.x && px.y < pc.uSize.y) {
+            float d = texelFetch(uDepthA, px, 0).r;
+            imageStore(uWorldDepth, px, vec4(d, 0.0, 0.0, 0.0));
+        }
+        return;
+    }
+
+    ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(HALO);
+    ivec2 maxCoord = pc.uSize - ivec2(1);
+    uint lid = gl_LocalInvocationIndex;
+
+    for (uint idx = lid; idx < uint(TILE_PIXELS); idx += 256u) {
+        int ty = int(idx) / TILE_DIM;
+        int tx = int(idx) - ty * TILE_DIM;
+        ivec2 samplePx = clamp(groupOrigin + ivec2(tx, ty), ivec2(0), maxCoord);
+
+        float dA = texelFetch(uDepthA, samplePx, 0).r;
+        float worldZ = dA;
+        uint isHand = 0u;
+
+        if (pc.uMode == MODE_IRIS) {
+            float dB = texelFetch(uDepthB, samplePx, 0).r;
+            if (abs(dA - dB) > pc.uEpsilon) {
+                isHand = 1u;
+                worldZ = dB;
+            }
+        } else if (pc.uMode == MODE_VANILLA_MASK) {
+            float dHand = texelFetch(uDepthB, samplePx, 0).r;
+            if (dHand > pc.uEpsilon) {
+                isHand = 1u;
+            }
+        }
+
+        sDepth[idx] = worldZ;
+        sHand[idx] = isHand;
+    }
+
+    barrier();
+
+    if (px.x >= pc.uSize.x || px.y >= pc.uSize.y) {
+        return;
+    }
+
+    int lx = int(gl_LocalInvocationID.x) + HALO;
+    int ly = int(gl_LocalInvocationID.y) + HALO;
+    int centerIdx = ly * TILE_DIM + lx;
+
+    float centerZ = sDepth[centerIdx];
+    uint mask = (sHand[centerIdx] != 0u) ? MASK_HAND_EXACT : 0u;
+
+    int r = clamp(pc.uRadius, 0, HALO);
+    int r2 = r * r;
+    if (r > 0 && pc.uMode != MODE_NO_HAND_MASK) {
+        for (int dy = -r; dy <= r; dy++) {
+            int rowBase = (ly + dy) * TILE_DIM + lx;
+            for (int dx = -r; dx <= r; dx++) {
+                if (dx * dx + dy * dy <= r2 && sHand[rowBase + dx] != 0u) {
+                    mask |= MASK_HAND_SAFETY;
+                    dy = r + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Reversed-Z background-side depth cliff hint: flag pixels adjacent to a significantly closer foreground surface.
+    float maxNeighborZ = centerZ;
+    for (int dy = -1; dy <= 1; dy++) {
+        int rowBase = (ly + dy) * TILE_DIM + lx;
+        for (int dx = -1; dx <= 1; dx++) {
+            maxNeighborZ = max(maxNeighborZ, sDepth[rowBase + dx]);
+        }
+    }
+    if (maxNeighborZ > max(centerZ * 1.25, centerZ + 1.0e-5)) {
+        mask |= MASK_DEPTH_CLIFF;
+    }
+
+    if (pc.uMode == MODE_IRIS) {
+        imageStore(uWorldDepth, px, vec4(centerZ, 0.0, 0.0, 0.0));
+    }
+    imageStore(uWorldMask, px, uvec4(mask, 0u, 0u, 0u));
+}

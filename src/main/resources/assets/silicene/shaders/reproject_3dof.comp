@@ -6,7 +6,7 @@ layout(set = 0, binding = 0) uniform sampler2D uWorldColor;
 layout(set = 0, binding = 1) uniform sampler2D uHudOverlay;
 layout(set = 0, binding = 2) uniform sampler2D uHandOverlay;
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uOutputImage;
-layout(set = 0, binding = 4) uniform sampler2D uHandMask;
+layout(set = 0, binding = 4) uniform usampler2D uHandMask;
 
 layout(push_constant, std430) uniform PushConstants {
     mat4 uRelRot;
@@ -23,7 +23,18 @@ const uint FLAG_HAND_MASK = 4u;
 const uint FLAG_FLIP_Y_OUTPUT = 8u;
 const uint FLAG_SWAP_RB = 16u;
 
-// Fills disoccluded background pixels whose reprojected srcPx lands inside the baked-in Iris hand.
+const uint MASK_HAND_EXACT = 1u;
+const uint MASK_HAND_ANY = 3u;
+
+bool isHandSafety(ivec2 ip) {
+    return (texelFetch(uHandMask, ip, 0).r & MASK_HAND_ANY) != 0u;
+}
+
+bool isHandExact(ivec2 ip) {
+    return (texelFetch(uHandMask, ip, 0).r & MASK_HAND_EXACT) != 0u;
+}
+
+// Fills disoccluded background pixels whose reprojected srcPx lands inside the baked-in hand.
 // Never samples inside uHandMask, completely eliminating the second "ghost hand" moving with the world.
 vec3 inpaintHandHole(vec2 srcPx, vec2 dstPx, vec2 worldSize, ivec2 maxWorldPx) {
     vec2 toDst = dstPx - srcPx;
@@ -55,7 +66,7 @@ vec3 inpaintHandHole(vec2 srcPx, vec2 dstPx, vec2 worldSize, ivec2 maxWorldPx) {
                 break;
             }
             ivec2 ip = clamp(ivec2(p), ivec2(0), maxWorldPx);
-            if (texelFetch(uHandMask, ip, 0).r < 0.5) {
+            if (!isHandSafety(ip)) {
                 hitT = t;
                 break;
             }
@@ -73,7 +84,7 @@ vec3 inpaintHandHole(vec2 srcPx, vec2 dstPx, vec2 worldSize, ivec2 maxWorldPx) {
             for (int b = 0; b < 3; b++) {
                 float mid = 0.5 * (lo + hi);
                 ivec2 ip = clamp(ivec2(srcPx + dir * mid), ivec2(0), maxWorldPx);
-                if (texelFetch(uHandMask, ip, 0).r < 0.5) {
+                if (!isHandSafety(ip)) {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -82,7 +93,7 @@ vec3 inpaintHandHole(vec2 srcPx, vec2 dstPx, vec2 worldSize, ivec2 maxWorldPx) {
             // Push 2px past the dilated mask boundary to avoid TAA/bloom bleed from the hand edge.
             vec2 samplePos = clamp(srcPx + dir * (hi + 2.0), vec2(0.5), worldSize - vec2(0.5));
             ivec2 checkIp = clamp(ivec2(samplePos), ivec2(0), maxWorldPx);
-            if (texelFetch(uHandMask, checkIp, 0).r >= 0.5) {
+            if (isHandSafety(checkIp)) {
                 samplePos = clamp(srcPx + dir * hi, vec2(0.5), worldSize - vec2(0.5));
             }
             vec3 c = texture(uWorldColor, samplePos / worldSize).rgb;
@@ -108,7 +119,7 @@ void main() {
     ivec2 dstWorldPx = px + pc.uCropOffset;
     vec3 color = vec3(0.0);
 
-    if (useHandMask && texelFetch(uHandMask, dstWorldPx, 0).r > 0.5) {
+    if (useHandMask && isHandExact(dstWorldPx)) {
         // Screen-locked first-person arm pixel: sample unwarped directly.
         color = texelFetch(uWorldColor, dstWorldPx, 0).rgb;
     } else {
@@ -133,7 +144,7 @@ void main() {
                 ivec2 maxWorldPx = ivec2(worldSize) - ivec2(1);
                 vec2 srcPx = srcUv * worldSize;
                 ivec2 srcIpx = clamp(ivec2(srcPx), ivec2(0), maxWorldPx);
-                if (useHandMask && (texelFetch(uHandMask, srcIpx, 0).r > 0.5 || texture(uHandMask, srcUv).r > 0.05)) {
+                if (useHandMask && isHandSafety(srcIpx)) {
                     color = inpaintHandHole(srcPx, vec2(dstWorldPx) + 0.5, worldSize, maxWorldPx);
                 } else {
                     color = texture(uWorldColor, srcUv).rgb;
