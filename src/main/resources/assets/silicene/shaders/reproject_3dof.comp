@@ -139,16 +139,18 @@ void main() {
                 (rayWorld.y * invNegZ) / pc.uTanHalfFov.y
             );
             vec2 worldSize = vec2(textureSize(uWorldColor, 0));
-            vec2 srcUv = (srcNdc * 0.5 + 0.5) / pc.uOverscanScale + (vec2(pc.uCropOffset) / worldSize);
-            if (all(greaterThanEqual(srcUv, vec2(0.0))) && all(lessThanEqual(srcUv, vec2(1.0)))) {
-                ivec2 maxWorldPx = ivec2(worldSize) - ivec2(1);
-                vec2 srcPx = srcUv * worldSize;
-                ivec2 srcIpx = clamp(ivec2(srcPx), ivec2(0), maxWorldPx);
-                if (useHandMask && isHandSafety(srcIpx)) {
-                    color = inpaintHandHole(srcPx, vec2(dstWorldPx) + 0.5, worldSize, maxWorldPx);
-                } else {
-                    color = texture(uWorldColor, srcUv).rgb;
-                }
+            vec2 srcUv = clamp(
+                (srcNdc * 0.5 + 0.5) / pc.uOverscanScale + (vec2(pc.uCropOffset) / worldSize),
+                vec2(0.0),
+                vec2(1.0)
+            );
+            ivec2 maxWorldPx = ivec2(worldSize) - ivec2(1);
+            vec2 srcPx = srcUv * worldSize;
+            ivec2 srcIpx = clamp(ivec2(srcPx), ivec2(0), maxWorldPx);
+            if (useHandMask && isHandSafety(srcIpx)) {
+                color = inpaintHandHole(srcPx, vec2(dstWorldPx) + 0.5, worldSize, maxWorldPx);
+            } else {
+                color = texture(uWorldColor, srcUv).rgb;
             }
         }
     }

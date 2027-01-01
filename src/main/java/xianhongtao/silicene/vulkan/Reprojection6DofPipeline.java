@@ -215,8 +215,8 @@ public final class Reprojection6DofPipeline {
 			this.jfaPipeline = createComputePipeline(device, stack, this.jfaPipelineLayout, this.jfaShaderModule);
 
 			// Pass 4 (composite + temporal fade + HUD): 0=UBO, 1=cleanWorld, 2=jfaSeedFinal, 3=prevTemp, 4=hud,
-			// 5=currTemp, 6=output
-			VkDescriptorSetLayoutBinding.Buffer compBindings = VkDescriptorSetLayoutBinding.calloc(7, stack);
+			// 5=currTemp, 6=output, 7=targetDepth, 8=histTargetDepth
+			VkDescriptorSetLayoutBinding.Buffer compBindings = VkDescriptorSetLayoutBinding.calloc(9, stack);
 			bind(compBindings, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 			bind(compBindings, 1, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 			bind(compBindings, 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -224,6 +224,8 @@ public final class Reprojection6DofPipeline {
 			bind(compBindings, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 			bind(compBindings, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 			bind(compBindings, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+			bind(compBindings, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+			bind(compBindings, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 			this.compositeSetLayout = createSetLayout(device, stack, compBindings);
 			this.compositePipelineLayout = createPipelineLayout(device, stack, this.compositeSetLayout, 0);
 			this.compositePipeline =
@@ -236,7 +238,7 @@ public final class Reprojection6DofPipeline {
 					.get(1)
 					.type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					.descriptorCount(18);
-			poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(4);
+			poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(6);
 			poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(8);
 
 			VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
@@ -496,8 +498,18 @@ public final class Reprojection6DofPipeline {
 		uboBuf.putFloat(492, 0.0f);
 		Vma.vmaFlushAllocation(device.vma(), this.uboAllocation, 0L, UBO_SIZE);
 
-		// Tighten JFA rounds to 3/4/5 (step 4/8/16 => +-28 / +-60 / +-124 full-res pixels) to minimize GPU overhead.
-		int maxJfaStep = (transDist < 0.12f) ? 4 : ((transDist < 0.35f) ? 8 : 16);
+		// Compute JFA step count from both rotation-induced hand shift and near-object translation parallax.
+		// Each half-res JFA sequence (maxJfaStep..1) reaches (4 * maxJfaStep - 2) full-res pixels inward.
+		// At 0.35m from a tree/wall, translation parallax is ~(transDist / 0.35) * (outputHeight * 0.5 / tanHalfFov).
+		float dYaw = wrapAngleDeltaDeg(presentPose.yawDeg() - renderPose.yawDeg());
+		float dPitch = presentPose.pitchDeg() - renderPose.pitchDeg();
+		float rotRad = (float) Math.toRadians(Math.hypot(dYaw, dPitch));
+		float tanHalfFov = (float) Math.tan(Math.toRadians(Math.max(30.0f, renderPose.fovYDeg())) * 0.5f);
+		float focalPx = (tanHalfFov > 1.0e-4f) ? (outputHeight * 0.5f) / tanHalfFov : (outputHeight * 0.7f);
+		float handShiftPx = rotRad * focalPx;
+		float nearTransShiftPx = (transDist / 0.35f) * focalPx;
+		float requiredReachPx = Math.max(handShiftPx, nearTransShiftPx) + 24.0f;
+		int maxJfaStep = selectMaxJfaStep(requiredReachPx);
 		int jfaRounds = Integer.numberOfTrailingZeros(maxJfaStep) + 1;
 		long finalJfaSeedView = (jfaRounds % 2 == 0) ? this.jfaSeedAView : this.jfaSeedBView;
 
@@ -552,7 +564,7 @@ public final class Reprojection6DofPipeline {
 			VkDescriptorImageInfo.Buffer currTempWriteInfo = imgInfo(stack, 0L, currTemporalView);
 			VkDescriptorImageInfo.Buffer outWriteInfo = imgInfo(stack, 0L, outputView);
 
-			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(36, stack);
+			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(38, stack);
 			int w = 0;
 			// splatCurrSet (4)
 			writeBuf(writes.get(w++), this.splatCurrSet, 0, VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboInfo);
@@ -648,6 +660,8 @@ public final class Reprojection6DofPipeline {
 			writeImg(writes.get(w++), this.compositeSet, 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, hudInfo);
 			writeImg(writes.get(w++), this.compositeSet, 5, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, currTempWriteInfo);
 			writeImg(writes.get(w++), this.compositeSet, 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outWriteInfo);
+			writeBuf(writes.get(w++), this.compositeSet, 7, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, tdInfo);
+			writeBuf(writes.get(w++), this.compositeSet, 8, VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, htdInfo);
 
 			VK10.vkUpdateDescriptorSets(device.vkDevice(), writes, null);
 
@@ -1108,6 +1122,35 @@ public final class Reprojection6DofPipeline {
 				VK10.vkCreateComputePipelines(device.vkDevice(), VK10.VK_NULL_HANDLE, pipeInfo, null, pPipeline),
 				"vkCreateComputePipelines");
 		return pPipeline.get(0);
+	}
+
+	private static float wrapAngleDeltaDeg(float deltaDeg) {
+		float wrapped = deltaDeg % 360.0f;
+		if (wrapped > 180.0f) {
+			wrapped -= 360.0f;
+		} else if (wrapped < -180.0f) {
+			wrapped += 360.0f;
+		}
+		return wrapped;
+	}
+
+	private static int selectMaxJfaStep(float requiredReachPx) {
+		if (requiredReachPx <= 14.0f) {
+			return 4;
+		}
+		if (requiredReachPx <= 30.0f) {
+			return 8;
+		}
+		if (requiredReachPx <= 62.0f) {
+			return 16;
+		}
+		if (requiredReachPx <= 126.0f) {
+			return 32;
+		}
+		if (requiredReachPx <= 254.0f) {
+			return 64;
+		}
+		return 128;
 	}
 
 	private static void checkVk(int result, String call) {

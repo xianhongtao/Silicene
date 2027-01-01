@@ -24,12 +24,41 @@ layout(set = 0, binding = 3) uniform sampler2D uPrevTemporalState;
 layout(set = 0, binding = 4) uniform sampler2D uHudOverlay;
 layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uCurrTemporalState;
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uOutputImage;
+layout(set = 0, binding = 7, std430) readonly buffer TargetDepthBuffer {
+    uint targetDepth[];
+};
+layout(set = 0, binding = 8, std430) readonly buffer HistTargetDepthBuffer {
+    uint histTargetDepth[];
+};
 
 const uint FLAG_HUD_OVERLAY = 1u;
 const uint FLAG_FLIP_Y_OUTPUT = 8u;
 const uint FLAG_SWAP_RB = 16u;
 const uint FLAG_DEBUG_HOLES = 32u;
 const uint JFA_INVALID_COORD = 0xFFFFFFFFu;
+
+// Matching Pass 2 uCleanWorld.a source class thresholds:
+// 0.00 = HOLE, 0.25 = HAND, 0.50 = OUT_OF_FOV, 0.70 = SKY, 0.85 = HIST_SOLID, 1.00 = CURR_SOLID
+const float THRESH_HOLE = 0.125;
+const float THRESH_BG_ELIGIBLE = 0.60;
+const float THRESH_SKY_MAX = 0.775;
+const float THRESH_HIST_MAX = 0.925;
+
+bool resolveBackgroundTapDepth(ivec2 sp, float tapClass, ivec2 outSize, out float outZ) {
+    outZ = 0.0;
+    // Reject holes, exact hand pixels, and out-of-FOV black margins.
+    if (tapClass < THRESH_BG_ELIGIBLE) {
+        return false;
+    }
+    if (tapClass < THRESH_SKY_MAX) {
+        outZ = 0.0;
+        return true;
+    }
+    int idx = sp.y * outSize.x + sp.x;
+    uint bits = (tapClass < THRESH_HIST_MAX) ? histTargetDepth[idx] : targetDepth[idx];
+    outZ = (bits > 0u) ? uintBitsToFloat(bits) : 0.0;
+    return true;
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -41,7 +70,7 @@ void main() {
     uint flags = uint(ubo.uCropAndFlags.z);
     vec4 cw = texelFetch(uCleanWorld, px, 0);
     vec3 color = cw.rgb;
-    bool isHole = (cw.a < 0.5);
+    bool isHole = (cw.a < THRESH_HOLE);
 
     if (isHole) {
         if ((flags & FLAG_DEBUG_HOLES) != 0u) {
@@ -72,43 +101,63 @@ void main() {
 
             if (anySeed) {
                 float maxAllowedZ = max(minZ * 1.25, minZ + 0.001);
-                ivec2 bestSeedPx = px;
-                float bestDist = 1.0e30;
+                ivec2 maxOut = outSize - ivec2(1);
                 vec2 curPos = vec2(px) + 0.5;
+
+                // Blend all depth-compatible seeds in the 2x2 half-res neighborhood with inverse-distance weights
+                // so a single outlier seed cannot paint an entire hole into a flat solid-colored Voronoi blob.
+                vec3 totalColor = vec3(0.0);
+                float totalWeight = 0.0;
 
                 for (int i = 0; i < 4; i++) {
                     if (seeds[i].x == JFA_INVALID_COORD) {
                         continue;
                     }
-                    float z = uintBitsToFloat(seeds[i].y);
-                    if (z > maxAllowedZ) {
+                    float seedZ = uintBitsToFloat(seeds[i].y);
+                    if (seedZ > maxAllowedZ) {
                         continue;
                     }
-                    ivec2 sp = ivec2(int(seeds[i].x & 0xFFFFu), int(seeds[i].x >> 16u));
-                    float d = length((vec2(sp) + 0.5) - curPos);
-                    if (d < bestDist) {
-                        bestDist = d;
-                        bestSeedPx = sp;
-                    }
-                }
+                    ivec2 seedPx = ivec2(int(seeds[i].x & 0xFFFFu), int(seeds[i].x >> 16u));
+                    float seedDist = length((vec2(seedPx) + 0.5) - curPos);
+                    int stride = (seedDist >= 10.0) ? 2 : 1;
+                    float tapMaxZ = max(seedZ * 1.20, seedZ + 0.001);
+                    float tapMinZ = seedZ * 0.75 - 0.001;
 
-                ivec2 maxOut = outSize - ivec2(1);
-                int stride = (bestDist >= 10.0) ? 2 : 1;
-                vec3 accum = vec3(0.0);
-                float wSum = 0.0;
-                for (int dy = -1; dy <= 1; dy++) {
-                    for (int dx = -1; dx <= 1; dx++) {
-                        ivec2 sp = clamp(bestSeedPx + ivec2(dx, dy) * stride, ivec2(0), maxOut);
-                        vec4 tap = texelFetch(uCleanWorld, sp, 0);
-                        if (tap.a > 0.5) {
-                            float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-                            accum += tap.rgb * w;
-                            wSum += w;
+                    vec3 localAccum = vec3(0.0);
+                    float localWSum = 0.0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            ivec2 sp = clamp(seedPx + ivec2(dx, dy) * stride, ivec2(0), maxOut);
+                            vec4 tap = texelFetch(uCleanWorld, sp, 0);
+                            float tapZ;
+                            if (resolveBackgroundTapDepth(sp, tap.a, outSize, tapZ)
+                                    && tapZ <= tapMaxZ
+                                    && tapZ >= tapMinZ) {
+                                float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                                localAccum += tap.rgb * w;
+                                localWSum += w;
+                            }
                         }
                     }
+
+                    vec3 seedColor;
+                    if (localWSum > 0.0) {
+                        seedColor = localAccum / localWSum;
+                    } else {
+                        vec4 seedTap = texelFetch(uCleanWorld, clamp(seedPx, ivec2(0), maxOut), 0);
+                        if (seedTap.a < THRESH_BG_ELIGIBLE) {
+                            continue;
+                        }
+                        seedColor = seedTap.rgb;
+                    }
+
+                    float seedW = 1.0 / (seedDist + 2.0);
+                    totalColor += seedColor * seedW;
+                    totalWeight += seedW;
                 }
-                if (wSum > 0.0) {
-                    color = accum / wSum;
+
+                if (totalWeight > 0.0) {
+                    color = totalColor / totalWeight;
                 }
             }
         }

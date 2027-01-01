@@ -27,7 +27,7 @@ layout(push_constant, std430) uniform PushConstants {
 } pc;
 
 const uint JFA_INVALID_COORD = 0xFFFFFFFFu;
-const float LAMBDA_DEPTH = 400.0;
+const float LAMBDA_DEPTH = 30.0;
 const float BARRIER_PENALTY = 10000.0;
 
 void main() {

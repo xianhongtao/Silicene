@@ -43,11 +43,18 @@ const uint MASK_HAND_EXACT = 1u;
 const uint MASK_HAND_ANY = 3u;
 const uint MASK_DEPTH_CLIFF = 4u;
 
+// Encoded into uCleanWorld.a (RGBA8_UNORM) so Pass 4 can distinguish source class and depth buffer.
+const float CLASS_HOLE = 0.0;
+const float CLASS_HAND = 0.25;
+const float CLASS_OUT_OF_FOV = 0.50;
+const float CLASS_SKY = 0.70;
+const float CLASS_HIST_SOLID = 0.85;
+const float CLASS_CURR_SOLID = 1.00;
+
 const uint JFA_INVALID_COORD = 0xFFFFFFFFu;
 
 shared uint sBgValid[256];
 shared float sBgDepth[256];
-shared uint sOutOfFov[256];
 
 bool isUvInside(vec2 uv) {
     // Rejects NaN/Inf as well as out-of-bounds UVs (unlike `< 0.0 || > 1.0` which passes NaN in GLSL).
@@ -55,6 +62,7 @@ bool isUvInside(vec2 uv) {
 }
 
 bool computeTargetRayDir(vec2 dstNdc, out vec3 outDir) {
+    outDir = vec3(0.0, 0.0, -1.0);
     vec4 hNear = ubo.uDstInvViewProj * vec4(dstNdc, 0.5, 1.0);
     vec4 hFar = ubo.uDstInvViewProj * vec4(dstNdc, 0.01, 1.0);
     if (abs(hNear.w) <= 1.0e-7 || abs(hFar.w) <= 1.0e-7) {
@@ -67,20 +75,9 @@ bool computeTargetRayDir(vec2 dstNdc, out vec3 outDir) {
     return dot(outDir, outDir) > 1.0e-12;
 }
 
-bool isRayInsideFrameFov(mat4 srcVP, vec2 dstNdc) {
-    vec3 dir;
-    if (!computeTargetRayDir(dstNdc, dir)) {
-        return false;
-    }
-    vec4 hSrc = srcVP * vec4(dir, 0.0);
-    if (hSrc.w <= 1.0e-5) {
-        return false;
-    }
-    vec2 srcUv = (hSrc.xy / hSrc.w) * 0.5 + 0.5;
-    return isUvInside(srcUv);
-}
-
 bool projectTargetToSrcUv(mat4 srcVP, vec3 deltaPos, vec2 dstNdc, float dstZ, out vec2 outUv, out float outExpectedZ) {
+    outUv = vec2(0.0);
+    outExpectedZ = 0.0;
     vec4 hDst = ubo.uDstInvViewProj * vec4(dstNdc, dstZ, 1.0);
     if (abs(hDst.w) <= 1.0e-7) {
         return false;
@@ -97,6 +94,37 @@ bool projectTargetToSrcUv(mat4 srcVP, vec3 deltaPos, vec2 dstNdc, float dstZ, ou
     return isUvInside(outUv);
 }
 
+float loadTargetDepthAt(ivec2 p, ivec2 outSize, bool isHistory) {
+    ivec2 c = clamp(p, ivec2(0), outSize - ivec2(1));
+    int idx = c.y * outSize.x + c.x;
+    uint bits = isHistory ? max(targetDepth[idx], histTargetDepth[idx]) : targetDepth[idx];
+    return (bits > 0u) ? uintBitsToFloat(bits) : 0.0;
+}
+
+// Checks whether a significantly closer foreground surface is still adjacent in the target depth buffer.
+// If not, the foreground moved away (disoccluded) and a Bit-2 background texel may carry TAA/Bloom halo bleed.
+bool hasCloserForegroundInTarget(ivec2 dstPx, ivec2 outSize, float dstZ, bool isHistory) {
+    float fgThresh = max(dstZ * 1.25, dstZ + 1.0e-4);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            if (loadTargetDepthAt(dstPx + ivec2(dx, dy), outSize, isHistory) > fgThresh) {
+                return true;
+            }
+        }
+    }
+    // Also check 2px cardinal neighbors to avoid false disocclusion on slight sub-pixel shifts.
+    if (loadTargetDepthAt(dstPx + ivec2(2, 0), outSize, isHistory) > fgThresh
+            || loadTargetDepthAt(dstPx + ivec2(-2, 0), outSize, isHistory) > fgThresh
+            || loadTargetDepthAt(dstPx + ivec2(0, 2), outSize, isHistory) > fgThresh
+            || loadTargetDepthAt(dstPx + ivec2(0, -2), outSize, isHistory) > fgThresh) {
+        return true;
+    }
+    return false;
+}
+
 bool sampleFromFrame(
         sampler2D colorTex,
         sampler2D depthTex,
@@ -104,10 +132,14 @@ bool sampleFromFrame(
         mat4 srcVP,
         vec3 deltaPos,
         ivec2 worldSize,
+        ivec2 outSize,
+        ivec2 dstPx,
         bool useHandMask,
+        bool isHistory,
         vec2 dstNdc,
         float dstZ,
         out vec3 outColor) {
+    outColor = vec3(0.0);
     vec2 srcUv;
     float expectedSrcZ;
     if (!projectTargetToSrcUv(srcVP, deltaPos, dstNdc, dstZ, srcUv, expectedSrcZ)) {
@@ -121,12 +153,13 @@ bool sampleFromFrame(
     ivec2 p01 = min(p00 + ivec2(0, 1), maxWorldPx);
     ivec2 p11 = min(p00 + ivec2(1, 1), maxWorldPx);
 
-    uint m00 = useHandMask ? texelFetch(maskTex, p00, 0).r : 0u;
-    uint m10 = useHandMask ? texelFetch(maskTex, p10, 0).r : 0u;
-    uint m01 = useHandMask ? texelFetch(maskTex, p01, 0).r : 0u;
-    uint m11 = useHandMask ? texelFetch(maskTex, p11, 0).r : 0u;
+    uint m00 = texelFetch(maskTex, p00, 0).r;
+    uint m10 = texelFetch(maskTex, p10, 0).r;
+    uint m01 = texelFetch(maskTex, p01, 0).r;
+    uint m11 = texelFetch(maskTex, p11, 0).r;
+    uint anyMask = m00 | m10 | m01 | m11;
 
-    if (((m00 | m10 | m01 | m11) & MASK_HAND_ANY) != 0u) {
+    if (useHandMask && (anyMask & MASK_HAND_ANY) != 0u) {
         return false;
     }
 
@@ -141,6 +174,17 @@ bool sampleFromFrame(
     float tol = max(expectedSrcZ * 0.08, 2.0e-4);
 
     if ((maxZ - minZ) <= max(maxZ * 0.05, 1.0e-4) && abs(avgZ - expectedSrcZ) <= tol) {
+        if ((anyMask & MASK_DEPTH_CLIFF) != 0u) {
+            // Background pixel adjacent to a foreground cliff: check if foreground moved away in target frame.
+            if (!hasCloserForegroundInTarget(dstPx, outSize, dstZ, isHistory)) {
+                // Disoccluded: reject to avoid TAA/Bloom halo ghosting; let history backfill or JFA fill cleanly.
+                return false;
+            }
+            // Foreground still adjacent (static or leading edge): point-sample nearest texel without digging a hole.
+            ivec2 nearestPx = clamp(ivec2(round(fCoord)), ivec2(0), maxWorldPx);
+            outColor = texelFetch(colorTex, nearestPx, 0).rgb;
+            return true;
+        }
         outColor = texture(colorTex, srcUv).rgb;
         return true;
     }
@@ -167,7 +211,10 @@ bool sampleFromFrame(
         bestPx = p11;
         bestMask = m11;
     }
-    if (bestErr <= tol && (bestMask & MASK_DEPTH_CLIFF) == 0u) {
+    if (bestErr <= tol) {
+        if ((bestMask & MASK_DEPTH_CLIFF) != 0u && !hasCloserForegroundInTarget(dstPx, outSize, dstZ, isHistory)) {
+            return false;
+        }
         outColor = texelFetch(colorTex, bestPx, 0).rgb;
         return true;
     }
@@ -184,6 +231,7 @@ bool sampleSkyFromFrame(
         vec2 dstNdc,
         float skyEps,
         out vec3 outColor) {
+    outColor = vec3(0.0);
     vec3 dir;
     if (!computeTargetRayDir(dstNdc, dir)) {
         return false;
@@ -214,9 +262,8 @@ void main() {
 
     bool inBounds = (px.x < outSize.x && px.y < outSize.y);
     vec3 color = vec3(0.0);
-    bool valid = false;
+    float pixelClass = CLASS_HOLE;
     bool isBgSeed = false;
-    bool outOfFov = false;
     float bgDepth = 0.0;
 
     if (inBounds) {
@@ -235,7 +282,7 @@ void main() {
 
         if (useHandMask && (texelFetch(uWorldMask, dstWorldPx, 0).r & MASK_HAND_EXACT) != 0u) {
             color = texelFetch(uWorldColor, dstWorldPx, 0).rgb;
-            valid = true;
+            pixelClass = CLASS_HAND;
             isBgSeed = false;
         } else {
             int flatIdx = px.y * outSize.x + px.x;
@@ -243,7 +290,7 @@ void main() {
             if (zBits == 0u) {
                 if (sampleSkyFromFrame(
                         uWorldColor, uWorldDepth, uWorldMask, ubo.uSrcViewProj, worldSize, useHandMask, dstNdc, skyEps, color)) {
-                    valid = true;
+                    pixelClass = CLASS_SKY;
                     isBgSeed = true;
                     bgDepth = 0.0;
                 }
@@ -256,19 +303,22 @@ void main() {
                         ubo.uSrcViewProj,
                         ubo.uDeltaPos.xyz,
                         worldSize,
+                        outSize,
+                        px,
                         useHandMask,
+                        false,
                         dstNdc,
                         dstZ,
                         color)) {
-                    valid = true;
-                    // Never seed JFA from ultra-near (<0.20m) clipping foliage/grass; only background surfaces seed JFA.
-                    isBgSeed = (dstZ <= 0.25);
+                    pixelClass = CLASS_CURR_SOLID;
+                    // Never seed JFA from near-plane (<6cm) lens-clipping geometry, but allow close walls/trees.
+                    isBgSeed = (dstZ <= 0.85);
                     bgDepth = dstZ;
                 }
             }
 
             // Stage 1 inpainting: 3D history-frame backfill from same continuityEpoch.
-            if (!valid && hasHistory) {
+            if (pixelClass == CLASS_HOLE && hasHistory) {
                 ivec2 histSize = ubo.uHistAndHalfSizes.xy;
                 uint hBits = histTargetDepth[flatIdx];
                 if (hBits > 0u) {
@@ -280,18 +330,21 @@ void main() {
                             ubo.uHistViewProj,
                             ubo.uHistDeltaPos.xyz,
                             histSize,
+                            outSize,
+                            px,
                             histHandMask,
+                            true,
                             dstNdc,
                             histZ,
                             color)) {
-                        valid = true;
-                        isBgSeed = (histZ <= 0.25);
+                        pixelClass = CLASS_HIST_SOLID;
+                        isBgSeed = (histZ <= 0.85);
                         bgDepth = histZ;
                     }
                 } else if (zBits == 0u) {
                     if (sampleSkyFromFrame(
                             uHistColor, uHistDepth, uHistMask, ubo.uHistViewProj, histSize, histHandMask, dstNdc, skyEps, color)) {
-                        valid = true;
+                        pixelClass = CLASS_SKY;
                         isBgSeed = true;
                         bgDepth = 0.0;
                     }
@@ -299,24 +352,17 @@ void main() {
             }
         }
 
-        // Distinguish out-of-FOV margins (fast flicks beyond source frustum) from true disocclusion holes:
-        // Out-of-FOV stays clean black and must NOT be flooded by JFA.
-        if (!valid) {
-            bool inCurrFov = isRayInsideFrameFov(ubo.uSrcViewProj, dstNdc);
-            bool inHistFov = hasHistory && isRayInsideFrameFov(ubo.uHistViewProj, dstNdc);
-            if (!inCurrFov && !inHistFov) {
-                outOfFov = true;
-                valid = true;
-                color = vec3(0.0);
-            }
+        // Keep out-of-FOV margins as CLASS_HOLE so JFA fills screen edges seamlessly on fast flicks
+        // instead of exposing harsh black wedges.
+        if (pixelClass == CLASS_HOLE) {
+            color = vec3(0.0);
         }
 
-        imageStore(uCleanWorld, px, vec4(color, valid ? 1.0 : 0.0));
+        imageStore(uCleanWorld, px, vec4(color, pixelClass));
     }
 
     sBgValid[lid] = isBgSeed ? 1u : 0u;
     sBgDepth[lid] = bgDepth;
-    sOutOfFov[lid] = outOfFov ? 1u : 0u;
 
     barrier();
 
@@ -327,7 +373,6 @@ void main() {
         ivec2 halfSize = ubo.uHistAndHalfSizes.zw;
         if (halfPx.x < halfSize.x && halfPx.y < halfSize.y) {
             bool found = false;
-            bool anyHoleInBlock = false;
             float farthestZ = 2.0;
             float nearestZ = 0.0;
             ivec2 bestCoord = ivec2(0);
@@ -343,8 +388,6 @@ void main() {
                         }
                         nearestZ = found ? max(nearestZ, z) : z;
                         found = true;
-                    } else if (sOutOfFov[sIdx] == 0u) {
-                        anyHoleInBlock = true;
                     }
                 }
             }
@@ -359,8 +402,7 @@ void main() {
                 uvec4 invalidSeed = uvec4(JFA_INVALID_COORD, 0u, 0u, 0u);
                 imageStore(uJfaSeedA, halfPx, invalidSeed);
                 imageStore(uJfaSeedB, halfPx, invalidSeed);
-                // Pure out-of-FOV blocks get barrier 0.0 so JFA early-exits and never floods into black margins.
-                imageStore(uJfaBarrier, halfPx, vec4(anyHoleInBlock ? -1.0 : 0.0, 0.0, 0.0, 0.0));
+                imageStore(uJfaBarrier, halfPx, vec4(-1.0, 0.0, 0.0, 0.0));
             }
         }
     }
