@@ -29,7 +29,7 @@ final class VkComputeHelperTest {
 	}
 
 	@Test
-	void writeSanitizedMatrixReplacesNonFiniteEntriesWithIdentityElements() {
+	void writeSanitizedMatrixFallsBackToFullIdentityOnAnyNonFiniteEntry() {
 		Matrix4f dirty = new Matrix4f(
 				Float.NaN,
 				2.0f,
@@ -50,14 +50,19 @@ final class VkComputeHelperTest {
 		ByteBuffer buf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 		VkComputeHelper.writeSanitizedMatrix(dirty, 0, buf);
 
-		// Column-major indices: diagonal elements are 0, 5, 10, 15.
-		assertEquals(1.0f, buf.getFloat(0)); // m00 was NaN -> 1.0
-		assertEquals(2.0f, buf.getFloat(4)); // m01 finite -> preserved
-		assertEquals(0.0f, buf.getFloat(8)); // m02 was +Inf -> 0.0
-		assertEquals(1.0f, buf.getFloat(20)); // m11 was -Inf -> 1.0
-		assertEquals(3.0f, buf.getFloat(28)); // m13 finite -> preserved
-		assertEquals(4.0f, buf.getFloat(40)); // m22 finite -> preserved
-		assertEquals(5.0f, buf.getFloat(48)); // m30 finite -> preserved
-		assertEquals(1.0f, buf.getFloat(60)); // m33 was NaN -> 1.0
+		for (int i = 0; i < 16; i++) {
+			float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+			assertEquals(expected, buf.getFloat(i * 4));
+		}
+
+		Matrix4f clean = new Matrix4f().translation(5.0f, 6.0f, 7.0f).scale(2.0f, 3.0f, 4.0f);
+		VkComputeHelper.writeSanitizedMatrix(clean, 0, buf);
+		assertEquals(2.0f, buf.getFloat(0));
+		assertEquals(3.0f, buf.getFloat(20));
+		assertEquals(4.0f, buf.getFloat(40));
+		assertEquals(5.0f, buf.getFloat(48));
+		assertEquals(6.0f, buf.getFloat(52));
+		assertEquals(7.0f, buf.getFloat(56));
+		assertEquals(1.0f, buf.getFloat(60));
 	}
 }

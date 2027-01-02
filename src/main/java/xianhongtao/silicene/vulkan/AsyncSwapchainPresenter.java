@@ -213,7 +213,7 @@ public final class AsyncSwapchainPresenter {
 						frame.commandBuffer(), stack, ctx.gpuPool().asyncOutputImage(f), importedTarget, copyW, copyH);
 				importedTarget.releaseToExternalQueue(
 						frame.commandBuffer(), stack, ctx.queue().queueFamilyIndex());
-				VK10.vkEndCommandBuffer(frame.commandBuffer());
+				frame.endOneTime();
 
 				long vkSignalVal = this.dxgiChannel.nextMonotonicFenceValue(acc);
 
@@ -229,8 +229,7 @@ public final class AsyncSwapchainPresenter {
 						.pSignalSemaphores(stack.longs(vkImportedSem));
 
 				long t3 = System.nanoTime();
-				ctx.queue().submit(submitInfo, frame.frameFence(), "vkQueueSubmit(dxgi)");
-				frame.markSubmitted();
+				frame.submit(ctx.queue(), submitInfo, "vkQueueSubmit(dxgi)");
 
 				this.dxgiChannel.waitVulkanSignal(d3dQueue, d3dFence, vkSignalVal);
 				this.dxgiChannel.executeBlitIfActive(acc, swapImages, blitTargets, d3dQueue, backBufIdx, importedIdx);
@@ -281,7 +280,7 @@ public final class AsyncSwapchainPresenter {
 					ctx.frameSlots().acquireNext(dev, ctx.mailbox(), ctx.queue(), "vkWaitForFences(wsi)")) {
 				long t1 = System.nanoTime();
 
-				VK10.vkResetFences(dev.vkDevice(), frame.acquireFence());
+				checkVk(VK10.vkResetFences(dev.vkDevice(), frame.acquireFence()), "vkResetFences(acquire)");
 				IntBuffer pImageIndex = stack.mallocInt(1);
 				int acquireRes = ctx.queue()
 						.acquireNextImage(
@@ -301,7 +300,15 @@ public final class AsyncSwapchainPresenter {
 					return Outcome.NO_SLOT_OR_BUSY;
 				}
 
-				VK10.vkWaitForFences(dev.vkDevice(), frame.acquireFence(), true, Long.MAX_VALUE);
+				int acquireWaitRes = VK10.vkWaitForFences(dev.vkDevice(), frame.acquireFence(), true, Long.MAX_VALUE);
+				if (acquireWaitRes != VK10.VK_SUCCESS) {
+					if (acquireWaitRes == VK10.VK_ERROR_DEVICE_LOST) {
+						ctx.queue().tripDeviceLost("vkWaitForFences(acquire)");
+						throw new SerializedQueue.DeviceLostException(
+								"vkWaitForFences(acquire) failed: VK_ERROR_DEVICE_LOST");
+					}
+					checkVk(acquireWaitRes, "vkWaitForFences(acquire)");
+				}
 				long t2 = System.nanoTime();
 
 				int imageIndex = pImageIndex.get(0);
@@ -368,7 +375,7 @@ public final class AsyncSwapchainPresenter {
 					}
 				}
 				swapTarget.transition(frame.commandBuffer(), stack, TrackedVkImage.Usage.PRESENT_SRC);
-				VK10.vkEndCommandBuffer(frame.commandBuffer());
+				frame.endOneTime();
 
 				VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack)
 						.sType$Default()
@@ -377,8 +384,7 @@ public final class AsyncSwapchainPresenter {
 						.pSignalSemaphores(stack.longs(finishedSemaphore));
 
 				long t3 = System.nanoTime();
-				ctx.queue().submit(submitInfo, frame.frameFence(), "vkQueueSubmit(wsi)");
-				frame.markSubmitted();
+				frame.submit(ctx.queue(), submitInfo, "vkQueueSubmit(wsi)");
 				long t4 = System.nanoTime();
 
 				VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)

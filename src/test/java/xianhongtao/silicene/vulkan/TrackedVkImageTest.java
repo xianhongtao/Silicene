@@ -74,19 +74,4 @@ final class TrackedVkImageTest {
 		assertEquals(VK10.VK_ACCESS_TRANSFER_WRITE_BIT, plan.srcAccess());
 		assertEquals(0, plan.dstAccess());
 	}
-
-	@Test
-	void computeDispatchAndFiniteHelpersGuardInvalidInputs() {
-		assertEquals(0, VkComputeHelper.computeWorkgroupCount(0, 16));
-		assertEquals(0, VkComputeHelper.computeWorkgroupCount(-5, 16));
-		assertEquals(0, VkComputeHelper.computeWorkgroupCount(128, 0));
-		assertEquals(1, VkComputeHelper.computeWorkgroupCount(1, 16));
-		assertEquals(1, VkComputeHelper.computeWorkgroupCount(16, 16));
-		assertEquals(2, VkComputeHelper.computeWorkgroupCount(17, 16));
-
-		assertEquals(1.5f, VkComputeHelper.sanitizeFinite(1.5f, 0.0f));
-		assertEquals(0.0f, VkComputeHelper.sanitizeFinite(Float.NaN, 0.0f));
-		assertEquals(1.0f, VkComputeHelper.sanitizeFinite(Float.POSITIVE_INFINITY, 1.0f));
-		assertEquals(-1.0f, VkComputeHelper.sanitizeFinite(Float.NEGATIVE_INFINITY, -1.0f));
-	}
 }

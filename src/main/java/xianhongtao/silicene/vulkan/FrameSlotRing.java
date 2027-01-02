@@ -9,6 +9,7 @@ import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
 import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
 import org.lwjgl.vulkan.VkFenceCreateInfo;
+import org.lwjgl.vulkan.VkSubmitInfo;
 import xianhongtao.silicene.Silicene;
 import xianhongtao.silicene.warp.FrameMailbox;
 
@@ -262,12 +263,28 @@ public final class FrameSlotRing {
 		}
 
 		public void beginOneTime(MemoryStack stack) {
-			VK10.vkResetFences(this.device.vkDevice(), this.frameFence);
-			VK10.vkResetCommandBuffer(this.commandBuffer, 0);
+			AsyncSwapchainPresenter.checkVk(
+					VK10.vkResetCommandBuffer(this.commandBuffer, 0), "vkResetCommandBuffer");
 			VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
 					.sType$Default()
 					.flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-			VK10.vkBeginCommandBuffer(this.commandBuffer, beginInfo);
+			AsyncSwapchainPresenter.checkVk(
+					VK10.vkBeginCommandBuffer(this.commandBuffer, beginInfo), "vkBeginCommandBuffer");
+		}
+
+		public void endOneTime() {
+			AsyncSwapchainPresenter.checkVk(
+					VK10.vkEndCommandBuffer(this.commandBuffer), "vkEndCommandBuffer");
+		}
+
+		public void submit(SerializedQueue queue, VkSubmitInfo submitInfo, String label) {
+			if (queue.isDeviceLost()) {
+				throw new SerializedQueue.DeviceLostException(label + " aborted: Vulkan device is already lost");
+			}
+			AsyncSwapchainPresenter.checkVk(
+					VK10.vkResetFences(this.device.vkDevice(), this.frameFence), "vkResetFences(submit)");
+			queue.submit(submitInfo, this.frameFence, label);
+			markSubmitted();
 		}
 
 		public void attachMailboxPair(int currentSlot, int historySlot) {

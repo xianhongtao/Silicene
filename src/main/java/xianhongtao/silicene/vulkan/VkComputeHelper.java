@@ -269,17 +269,18 @@ final class VkComputeHelper {
 	}
 
 	/**
-	 * Writes a 4x4 matrix into {@code out} at {@code byteOffset} in column-major order,
-	 * replacing any NaN/Infinity element with the corresponding identity matrix element so
-	 * degenerate camera matrices never poison GPU compute shaders.
+	 * Writes a 4x4 matrix into {@code out} at {@code byteOffset} in column-major order.
+	 * If any element is NaN or Infinity, writes the full 4x4 identity matrix so degenerate
+	 * camera matrices never poison GPU compute shaders.
 	 */
 	static void writeSanitizedMatrix(Matrix4f m, int byteOffset, ByteBuffer out) {
 		m.get(byteOffset, out);
 		for (int i = 0; i < 16; i++) {
-			int pos = byteOffset + i * 4;
-			float v = out.getFloat(pos);
-			if (!Float.isFinite(v)) {
-				out.putFloat(pos, (i % 5 == 0) ? 1.0f : 0.0f);
+			if (!Float.isFinite(out.getFloat(byteOffset + i * 4))) {
+				for (int j = 0; j < 16; j++) {
+					out.putFloat(byteOffset + j * 4, (j % 5 == 0) ? 1.0f : 0.0f);
+				}
+				return;
 			}
 		}
 	}

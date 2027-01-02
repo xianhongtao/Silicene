@@ -75,4 +75,21 @@ final class DxgiPresentChannelTest {
 		assertThrows(IllegalStateException.class, () -> channel.executeChecked("signal", () -> nonFatalError));
 		assertFalse(channel.isDeviceRemoved());
 	}
+
+	@Test
+	void waitAndDrainRespectDeviceRemovedCircuitBreaker() {
+		DxgiPresentChannel channel = new DxgiPresentChannel();
+		channel.setLastDoneFenceValueForTest(42L);
+
+		assertThrows(
+				SerializedQueue.DeviceLostException.class,
+				() -> channel.executePresent(() -> DxgiPresentChannel.DXGI_ERROR_DEVICE_HUNG));
+		assertTrue(channel.isDeviceRemoved());
+
+		assertThrows(SerializedQueue.DeviceLostException.class, () -> channel.waitPreviousPresent(null));
+
+		// drainPending clears pending fence state immediately without blocking on a removed device.
+		channel.drainPending(null);
+		assertEquals(0L, channel.lastDoneFenceValue());
+	}
 }

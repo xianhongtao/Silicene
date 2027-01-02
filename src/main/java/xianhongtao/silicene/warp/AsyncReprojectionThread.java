@@ -130,7 +130,7 @@ public final class AsyncReprojectionThread {
 		if (this.renderFinishedSemaphores.length > 0) {
 			VulkanDevice destroyDev = previousDevice != null ? previousDevice : device;
 			this.lifecycleGate.runWhenDrained(
-					() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
+					this::pauseAndDrainInternal,
 					() -> destroyRenderFinishedSemaphoresLocked(destroyDev),
 					() -> {
 						this.renderFinishedSemaphores = new long[0];
@@ -165,7 +165,7 @@ public final class AsyncReprojectionThread {
 		if (this.renderFinishedSemaphores.length > 0) {
 			VulkanDevice destroyDev = previousDevice != null ? previousDevice : device;
 			this.lifecycleGate.runWhenDrained(
-					() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
+					this::pauseAndDrainInternal,
 					() -> destroyRenderFinishedSemaphoresLocked(destroyDev),
 					() -> {
 						this.renderFinishedSemaphores = new long[0];
@@ -383,13 +383,20 @@ public final class AsyncReprojectionThread {
 	/**
 	 * Runs {@code safeMutation} only after confirming the async consumer thread and all in-flight
 	 * GPU fences are drained; otherwise runs {@code onIncompleteDrain} to avoid GPU use-after-free.
+	 * If the thread was actively running before the drain and the mutation succeeds, it is resumed.
 	 */
 	public synchronized boolean runWhenDrained(Runnable safeMutation, Runnable onIncompleteDrain, String context) {
-		return this.lifecycleGate.runWhenDrained(
-				() -> !(this.running && !this.paused) || pauseAndDrainInternal(),
-				safeMutation,
-				onIncompleteDrain,
-				context);
+		boolean wasActive = this.running && !this.paused;
+		boolean drained = this.lifecycleGate.runWhenDrained(
+				this::pauseAndDrainInternal, safeMutation, onIncompleteDrain, context);
+		if (drained && wasActive && this.running) {
+			this.paused = false;
+			Thread t = this.thread;
+			if (t != null) {
+				LockSupport.unpark(t);
+			}
+		}
+		return drained;
 	}
 
 	private boolean pauseAndDrainInternal() {

@@ -624,14 +624,23 @@ public final class ReprojectionController {
 					&& this.mailboxPool.needsResize(
 							layout.worldWidth(), layout.worldHeight(), layout.outputWidth(), layout.outputHeight())) {
 				boolean resized = this.asyncThread.runWhenDrained(
-						() -> this.mailboxPool.ensureSize(
-								device,
-								vkEncoder,
-								this.mailbox,
-								layout.worldWidth(),
-								layout.worldHeight(),
-								layout.outputWidth(),
-								layout.outputHeight()),
+						() -> {
+							abortActiveAsyncWriteSlot();
+							if (this.pendingPublishSlot >= 0) {
+								this.mailbox.abortWriteSlot(this.pendingPublishSlot);
+								this.pendingPublishSlot = -1;
+							}
+							this.pendingPublishPose = null;
+							this.mailbox.resetAll();
+							this.mailboxPool.ensureSize(
+									device,
+									vkEncoder,
+									this.mailbox,
+									layout.worldWidth(),
+									layout.worldHeight(),
+									layout.outputWidth(),
+									layout.outputHeight());
+						},
 						null,
 						"mailboxPool.ensureSize");
 				if (!resized) {

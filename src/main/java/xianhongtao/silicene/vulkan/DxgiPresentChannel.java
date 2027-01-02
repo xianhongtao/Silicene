@@ -60,6 +60,10 @@ public final class DxgiPresentChannel {
 	}
 
 	public void waitPreviousPresent(D3D12Fence d3dFence) {
+		if (this.deviceRemoved.get()) {
+			throw new SerializedQueue.DeviceLostException(
+					"D3D12Fence.waitValue aborted: DXGI/D3D12 device is already removed");
+		}
 		long prevDone = this.lastDoneFenceValue;
 		if (prevDone > 0L && d3dFence != null) {
 			d3dFence.waitValue(prevDone);
@@ -68,13 +72,24 @@ public final class DxgiPresentChannel {
 
 	public void drainPending(D3D12GpuSurface dxgiSurface) {
 		long pending = this.lastDoneFenceValue;
-		if (dxgiSurface != null && pending > 0L) {
+		if (pending <= 0L) {
+			return;
+		}
+		if (this.deviceRemoved.get()) {
+			this.lastDoneFenceValue = 0L;
+			return;
+		}
+		if (dxgiSurface != null) {
 			D3D12Fence d3dFence = ((D3D12GpuSurfaceAccessor) dxgiSurface).silicene$getFence();
 			if (d3dFence != null) {
 				d3dFence.waitValue(pending);
 			}
 			this.lastDoneFenceValue = 0L;
 		}
+	}
+
+	void setLastDoneFenceValueForTest(long value) {
+		this.lastDoneFenceValue = value;
 	}
 
 	public void waitVulkanSignal(D3D12CommandQueue d3dQueue, D3D12Fence d3dFence, long signalValue) {

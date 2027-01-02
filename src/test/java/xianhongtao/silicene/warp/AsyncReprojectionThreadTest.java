@@ -68,4 +68,18 @@ final class AsyncReprojectionThreadTest {
 		assertDoesNotThrow(() -> asyncThread.stopAndDestroy(null));
 		assertFalse(asyncThread.isRunning());
 	}
+
+	@Test
+	void runWhenDrainedExecutesMutationWhenIdleAndKeepsIdleState() {
+		FrameMailbox mailbox = new FrameMailbox();
+		AsyncReprojectionThread asyncThread = new AsyncReprojectionThread(
+				new ReprojectionLifecycleManager(), new PoseSampler(), mailbox, new MailboxGpuPool());
+
+		boolean[] ran = {false};
+		boolean ok = asyncThread.runWhenDrained(() -> ran[0] = true, null, "test-idle-mutation");
+
+		assertTrue(ok);
+		assertTrue(ran[0]);
+		assertFalse(asyncThread.isRunning());
+	}
 }
