@@ -536,7 +536,7 @@ public final class ReprojectionController {
 	public void drainAndDestroy() {
 		this.swapchainTakenOver = false;
 		this.pendingTakeover = false;
-		this.cameraTracker.stopRawMouseAndRestoreSdl();
+		this.cameraTracker.stopRawMouse();
 
 		abortActiveAsyncWriteSlot();
 		if (this.pendingPublishSlot >= 0) {

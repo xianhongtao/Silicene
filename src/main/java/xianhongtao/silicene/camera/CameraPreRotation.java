@@ -47,7 +47,7 @@ public final class CameraPreRotation {
 	}
 
 	/**
-	 * Direct delta recording for 1000Hz Win32 Raw Input samples (no angle wrapping ambiguity).
+	 * Direct delta recording for high-frequency SDL3 raw mouse samples (no angle wrapping ambiguity).
 	 */
 	public synchronized void recordDelta(float dYawDeg, float dPitchDeg, long timestampNanos) {
 		if (dYawDeg == 0.0f && dPitchDeg == 0.0f) {
@@ -61,7 +61,7 @@ public final class CameraPreRotation {
 	}
 
 	/**
-	 * Angle-based fallback recording when Win32 Raw Input is inactive.
+	 * Angle-based fallback recording when high-frequency mouse tracking is inactive.
 	 */
 	public synchronized void recordMouseSample(float yawDeg, float pitchDeg, long timestampNanos) {
 		if (!this.hasLastAngle) {

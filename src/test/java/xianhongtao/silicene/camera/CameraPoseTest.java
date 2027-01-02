@@ -6,8 +6,6 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledOnOs;
-import org.junit.jupiter.api.condition.OS;
 import xianhongtao.silicene.warp.OverscanController;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -434,18 +432,35 @@ final class CameraPoseTest {
 	}
 
 	@Test
-	@EnabledOnOs(OS.WINDOWS)
-	void win32RawMouseInputRegistersAndStopsCleanly() throws InterruptedException {
-		Win32RawMouseInput input = new Win32RawMouseInput();
-		try {
-			input.start((dYaw, dPitch) -> {});
-			long deadline = System.nanoTime() + 500_000_000L;
-			while (!input.isStarted() && System.nanoTime() < deadline) {
-				Thread.sleep(10L);
-			}
-			assertTrue(input.isStarted(), "Expected Win32RawMouseInput to register WM_INPUT successfully");
-		} finally {
-			input.stop();
-		}
+	void sdlEventWatchTracksPendingMotionDeltasCleanly() {
+		SdlEventWatchMouseInput input = new SdlEventWatchMouseInput();
+		float[] seen = new float[2];
+		input.setConsumerForTest((dYaw, dPitch) -> {
+			seen[0] += dYaw;
+			seen[1] += dPitch;
+		});
+		input.setActive(true, 0.25f, -0.5f);
+
+		input.onRelativeMotion(10.0f, 4.0f);
+		assertEquals(2.5f, seen[0], 1e-5f);
+		assertEquals(-2.0f, seen[1], 1e-5f);
+
+		float[] pending = new float[2];
+		input.getPendingAngleDeltas(pending);
+		assertEquals(2.5f, pending[0], 1e-5f);
+		assertEquals(-2.0f, pending[1], 1e-5f);
+
+		// Main thread consumes part of the motion; only the remaining unconsumed delta stays pending.
+		input.onMainThreadConsumedMovement(6.0, 4.0);
+		input.getPendingAngleDeltas(pending);
+		assertEquals(1.0f, pending[0], 1e-5f);
+		assertEquals(0.0f, pending[1], 1e-5f);
+
+		// Deactivating clears pending counts and suppresses subsequent deltas.
+		input.setActive(false, 0.0f, 0.0f);
+		input.onRelativeMotion(20.0f, 20.0f);
+		input.getPendingAngleDeltas(pending);
+		assertEquals(0.0f, pending[0], 1e-5f);
+		assertEquals(0.0f, pending[1], 1e-5f);
 	}
 }

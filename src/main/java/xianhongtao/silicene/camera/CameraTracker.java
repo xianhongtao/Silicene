@@ -24,7 +24,7 @@ import xianhongtao.silicene.warp.OverscanController;
 
 /**
  * Coordinates Minecraft camera tracking for Silicene: perspective switches, third-person orbital
- * geometry, pre-rotation offsets, 1000Hz Win32 raw mouse synchronization, 20Hz tick trajectory &
+ * geometry, pre-rotation offsets, high-frequency SDL3 mouse synchronization, 20Hz tick trajectory &
  * camera-effect sampling, and per-frame {@link CameraPose} capture.
  */
 public final class CameraTracker {
@@ -88,7 +88,7 @@ public final class CameraTracker {
 		syncCameraTypeTransition(mc);
 		this.lastCameraUpdateNanos = System.nanoTime();
 		this.poseSampler.recordCameraBaseAngles(baseYaw, basePitch);
-		if (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed() && this.rawMouse.isForwardingActive()) {
+		if (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed() && this.rawMouse.isTrackingActive()) {
 			this.rawMouse.getPendingAngleDeltas(this.pendingCameraRawAngles);
 			this.poseSampler.reanchorPreservingPendingRaw(
 					baseYaw, basePitch, this.pendingCameraRawAngles[0], this.pendingCameraRawAngles[1]);
@@ -261,8 +261,8 @@ public final class CameraTracker {
 				renderEffects);
 	}
 
-	public void stopRawMouseAndRestoreSdl() {
-		this.rawMouse.stopAndRestoreSdl();
+	public void stopRawMouse() {
+		this.rawMouse.stop();
 	}
 
 	public void resetState() {
