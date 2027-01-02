@@ -263,8 +263,7 @@ public final class FrameSlotRing {
 		}
 
 		public void beginOneTime(MemoryStack stack) {
-			AsyncSwapchainPresenter.checkVk(
-					VK10.vkResetCommandBuffer(this.commandBuffer, 0), "vkResetCommandBuffer");
+			AsyncSwapchainPresenter.checkVk(VK10.vkResetCommandBuffer(this.commandBuffer, 0), "vkResetCommandBuffer");
 			VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
 					.sType$Default()
 					.flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
@@ -273,8 +272,7 @@ public final class FrameSlotRing {
 		}
 
 		public void endOneTime() {
-			AsyncSwapchainPresenter.checkVk(
-					VK10.vkEndCommandBuffer(this.commandBuffer), "vkEndCommandBuffer");
+			AsyncSwapchainPresenter.checkVk(VK10.vkEndCommandBuffer(this.commandBuffer), "vkEndCommandBuffer");
 		}
 
 		public void submit(SerializedQueue queue, VkSubmitInfo submitInfo, String label) {
