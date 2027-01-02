@@ -1,6 +1,7 @@
 package xianhongtao.silicene.vulkan;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import org.joml.Matrix4f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -16,7 +17,6 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageCreateInfo;
-import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
@@ -30,7 +30,7 @@ import java.nio.LongBuffer;
 
 /**
  * Shared low-level Vulkan resource creation, descriptor writing, barrier recording,
- * and teardown helpers for Silicene compute pipelines and GPU image pools.
+ * checked compute dispatch, and teardown helpers for Silicene compute pipelines and GPU image pools.
  */
 final class VkComputeHelper {
 	private VkComputeHelper() {}
@@ -212,23 +212,6 @@ final class VkComputeHelper {
 				.pImageInfo(info);
 	}
 
-	static void fillGeneralBarrier(VkImageMemoryBarrier barrier, long image, int dstAccessMask) {
-		barrier.sType$Default()
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(image)
-				.srcAccessMask(0)
-				.dstAccessMask(dstAccessMask);
-		barrier.subresourceRange()
-				.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-				.baseMipLevel(0)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-	}
-
 	static void recordComputeToComputeBarrier(VkCommandBuffer cmdBuf, MemoryStack stack) {
 		recordBarrier(
 				cmdBuf,
@@ -262,6 +245,44 @@ final class VkComputeHelper {
 				.layerCount(1);
 		region.extent().width(width).height(height).depth(1);
 		return region;
+	}
+
+	static int computeWorkgroupCount(int extent, int workgroupSize) {
+		if (extent <= 0 || workgroupSize <= 0) {
+			return 0;
+		}
+		return (extent + workgroupSize - 1) / workgroupSize;
+	}
+
+	static boolean dispatchChecked(VkCommandBuffer cmdBuf, int width, int height, int workgroupSize) {
+		int groupsX = computeWorkgroupCount(width, workgroupSize);
+		int groupsY = computeWorkgroupCount(height, workgroupSize);
+		if (groupsX <= 0 || groupsY <= 0) {
+			return false;
+		}
+		VK10.vkCmdDispatch(cmdBuf, groupsX, groupsY, 1);
+		return true;
+	}
+
+	static float sanitizeFinite(float value, float fallback) {
+		return Float.isFinite(value) ? value : fallback;
+	}
+
+	/**
+	 * Writes a 4x4 matrix into {@code out} at {@code byteOffset} in column-major order.
+	 * If any element is NaN or Infinity, writes the full 4x4 identity matrix so degenerate
+	 * camera matrices never poison GPU compute shaders.
+	 */
+	static void writeSanitizedMatrix(Matrix4f m, int byteOffset, ByteBuffer out) {
+		m.get(byteOffset, out);
+		for (int i = 0; i < 16; i++) {
+			if (!Float.isFinite(out.getFloat(byteOffset + i * 4))) {
+				for (int j = 0; j < 16; j++) {
+					out.putFloat(byteOffset + j * 4, (j % 5 == 0) ? 1.0f : 0.0f);
+				}
+				return;
+			}
+		}
 	}
 
 	static void destroyPipelineTriple(VulkanDevice device, long pipeline, long layout, long setLayout) {

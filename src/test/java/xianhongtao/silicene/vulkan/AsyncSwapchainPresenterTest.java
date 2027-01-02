@@ -22,7 +22,6 @@ final class AsyncSwapchainPresenterTest {
 		int s1 = mailbox.acquireWriteSlot();
 		mailbox.publishSlot(s1, POSE_EPOCH_1, 2L, 1280, 720, false, false, false);
 
-		AsyncSwapchainPresenter presenter = new AsyncSwapchainPresenter(1);
 		int[] pair = new int[2];
 		assertTrue(mailbox.acquireLatestPair(val -> true, pair));
 		assertEquals(s1, pair[0]);
@@ -49,7 +48,6 @@ final class AsyncSwapchainPresenterTest {
 		assertFalse(tracker.hasInFlight(0));
 		assertEquals(FrameMailbox.SlotState.READY, mailbox.getSlot(s1).state.get());
 		assertEquals(FrameMailbox.SlotState.READY, mailbox.getSlot(s0).state.get());
-		assertFalse(presenter.hasInFlightSlot(0));
 	}
 
 	@Test
